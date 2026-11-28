@@ -27,6 +27,13 @@ const RELAYABLE_EVENT_TYPES: &[&str] = &[
     "webrtc-offer",
     "webrtc-answer",
     "ice-candidate",
+    // Screen sharing within an already-connected 1:1 call: the sharer tells
+    // the peer explicitly, rather than the peer inferring it from the SDP,
+    // so the two can't race/desync when the resulting renegotiation's
+    // offer/answer is still in flight -- see `lib/calls.ts`'s header
+    // comment above `startScreenShare`.
+    "screen-share-start",
+    "screen-share-stop",
 ];
 
 /// Signaling for a voice channel's WebRTC mesh (see `routes/voice.rs` and

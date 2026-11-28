@@ -13,13 +13,31 @@
     rejectOrHangUp,
     toggleMic,
     toggleCamera,
+    localScreenStream,
+    remoteScreenStream,
+    sharingScreen,
+    peerSharingScreen,
+    startScreenShare,
+    stopScreenShare,
   } from '../lib/calls';
 
   let localVideoEl: HTMLVideoElement;
-  let remoteVideoEl: HTMLVideoElement;
+  let mainVideoEl: HTMLVideoElement;
+  let remoteCameraPipEl: HTMLVideoElement;
 
   $: if (localVideoEl) localVideoEl.srcObject = $localStream;
-  $: if (remoteVideoEl) remoteVideoEl.srcObject = $remoteStream;
+
+  // The screen share (whichever side's) takes over the main area; the
+  // peer's camera, if they have one live, drops into a second small corner
+  // feed so it isn't lost entirely -- sharing a screen doesn't stop either
+  // side's camera (see `calls.ts`'s `localScreenStream` doc comment), so
+  // there's a real feed to show there. Preferring the peer's screen over
+  // our own when (unusually) both are sharing at once, since it's the one
+  // the user is actually trying to watch.
+  $: mainStream = $remoteScreenStream ?? $localScreenStream ?? $remoteStream;
+  $: showingScreenShare = !!($remoteScreenStream || $localScreenStream);
+  $: if (mainVideoEl) mainVideoEl.srcObject = mainStream;
+  $: if (remoteCameraPipEl) remoteCameraPipEl.srcObject = showingScreenShare ? $remoteStream : null;
 
   const circleButton =
     'w-12 h-12 rounded-full flex items-center justify-center border-2 transition-all text-lg';
@@ -49,13 +67,33 @@
 
       {#if $callState.status === 'connecting' || $callState.status === 'connected'}
         <div class="relative bg-[#0a0e0a] border border-[#00aa00]/50 aspect-video overflow-hidden">
-          {#if $remoteStream}
+          {#if mainStream}
             <!-- svelte-ignore a11y-media-has-caption -->
-            <video bind:this={remoteVideoEl} autoplay playsinline class="w-full h-full object-cover" />
+            <video
+              bind:this={mainVideoEl}
+              autoplay
+              playsinline
+              muted={mainStream === $localScreenStream}
+              class="w-full h-full {showingScreenShare ? 'object-contain' : 'object-cover'}"
+            />
           {:else}
             <div class="w-full h-full flex items-center justify-center text-[#006600] text-sm">
               Waiting for video...
             </div>
+          {/if}
+          {#if $peerSharingScreen}
+            <div class="absolute top-2 left-2 bg-black/80 border border-[#00ff00]/60 px-2 py-0.5 text-[#00ff00] text-xs">
+              {$callState.peerUsername ?? 'They'} is sharing their screen
+            </div>
+          {/if}
+          {#if showingScreenShare && $remoteStream}
+            <!-- svelte-ignore a11y-media-has-caption -->
+            <video
+              bind:this={remoteCameraPipEl}
+              autoplay
+              playsinline
+              class="absolute bottom-2 left-2 w-28 h-20 object-cover border border-[#00aa00]/60 bg-black"
+            />
           {/if}
           {#if $callState.withVideo}
             <!-- svelte-ignore a11y-media-has-caption -->
@@ -105,6 +143,16 @@
               title={$cameraOff ? 'Turn camera on' : 'Turn camera off'}
             >
               {$cameraOff ? '📷' : '🎥'}
+            </button>
+          {/if}
+          {#if $callState.status === 'connected'}
+            <button
+              type="button"
+              class="{circleButton} {$sharingScreen ? 'bg-[#00ff00]/20 border-[#00ff00] text-[#00ff00]' : 'bg-black border-[#00aa00]/50 text-[#00aa00]'}"
+              on:click={() => ($sharingScreen ? stopScreenShare() : startScreenShare())}
+              title={$sharingScreen ? 'Stop sharing your screen' : 'Share your screen'}
+            >
+              🖥️
             </button>
           {/if}
           <button
