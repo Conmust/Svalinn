@@ -5,13 +5,21 @@
 //! and `routes::moderation` for the read side.
 //!
 //! [`record`] is called right after the action it's logging has already
-//! succeeded. A failure here is logged (by user id only, matching
-//! `email_privacy`'s convention of never trusting a log line with anything
-//! sensitive) and swallowed rather than surfaced to the caller: the
-//! moderation action itself already happened and already told the acting
-//! moderator it succeeded, so failing their whole request at this point --
-//! purely because the *record* of it couldn't be written -- would be a
-//! worse outcome than a gap in the log.
+//! succeeded. A failure here is logged and swallowed rather than surfaced
+//! to the caller: the moderation action itself already happened and
+//! already told the acting moderator it succeeded, so failing their whole
+//! request at this point -- purely because the *record* of it couldn't be
+//! written -- would be a worse outcome than a gap in the log.
+//!
+//! The failure log line below identifies the server/actor by
+//! `email_privacy::log_ref` rather than their raw ids. That function
+//! predates this module (see its doc comment) and isn't email-specific --
+//! it's a generic one-way stand-in for a UUID, safe to put in a log line in
+//! its place -- and reusing it here matches this codebase's established
+//! fix for CodeQL's cleartext-logging check, which flags *any* bare id
+//! traced into a log line as potentially sensitive, not only ones that
+//! happen to come from an email-bearing query (see commit ed3809d1, which
+//! introduced `log_ref` for exactly that class of alert).
 
 use serde_json::Value;
 use uuid::Uuid;
@@ -73,8 +81,10 @@ pub async fn record(
     .await;
 
     if let Err(e) = result {
+        let server_ref = crate::email_privacy::log_ref(server_id);
+        let actor_ref = crate::email_privacy::log_ref(actor_id);
         eprintln!(
-            "❌ Failed to record audit log entry ({action}) for server {server_id}, actor {actor_id}: {e}"
+            "❌ Failed to record audit log entry ({action}) for server ref {server_ref}, actor ref {actor_ref}: {e}"
         );
     }
 }
