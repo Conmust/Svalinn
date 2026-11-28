@@ -631,12 +631,12 @@ Color is used sparingly. Frost blue is reserved for active states, unread indica
 - Anonymous patron payments via blind RSA tokens
 - Local SQLite message cache for channels and DMs (offline/fast-start)
 - Better moderation tooling (audit logs)
+- Screen sharing in 1:1 voice/video calls
 - CI: unit tests, type-check/build, full e2e suite, CodeQL
 - Self-hosting documentation (Docker Compose stack, reverse proxy, backups, upgrades, hardening — see [docs/self-hosting.md](docs/self-hosting.md))
 
 ### Next — Community Foundations
 
-- Screen sharing
 - Desktop packaging and published release builds for Windows/macOS/Linux
 - Published, methodologically documented performance benchmarks
 
