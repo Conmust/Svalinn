@@ -1,9 +1,10 @@
-// A local, encrypted-at-rest cache of each channel's most recent
-// already-decrypted messages, so switching into a channel -- or opening
-// the app with no network at all -- can render its last known history
-// immediately, instead of a blank panel until the server responds. This is
-// the "Local SQLite message cache" / "Local message cache for
-// offline/fast-start" item from the README roadmap.
+// A local, encrypted-at-rest cache of each channel's and each DM
+// conversation's most recent already-decrypted messages, so switching into
+// a channel or a conversation -- or opening the app with no network at all
+// -- can render its last known history immediately, instead of a blank
+// panel until the server responds. This is the "Local SQLite message
+// cache" / "Local message cache for offline/fast-start" item from the
+// README roadmap, covering both channels and DMs.
 //
 // --- How this differs from message-history.ts -----------------------------
 //
@@ -11,18 +12,32 @@
 // plaintext (keyed by message id, in IndexedDB) so a message already read
 // once stays readable even after its one-time ratchet key is gone -- see
 // that file's header comment. But it has no notion of *which* messages
-// belong to a channel or in what order, so it can't answer "what did this
-// channel look like" without the server's own paginated history endpoint
-// having already run (and succeeded) first.
+// belong to a channel/conversation or in what order, so it can't answer
+// "what did this look like" without the server's own paginated history
+// endpoint having already run (and succeeded) first.
 //
-// This module fills that specific gap: a per-channel, ordered snapshot of
-// the last page or so of messages this device has actually rendered,
-// stored in SQLite (via the Tauri sql plugin, not IndexedDB -- see
-// `src-tauri/src/lib.rs`'s `MESSAGE_CACHE_DB_URL` for why a *second*,
-// differently-shaped local store rather than extending the first one).
-// `ChatArea.svelte` writes to it opportunistically, every time it finishes
-// rendering a channel's messages with everything decrypted, and reads from
-// it the instant a channel is opened, before the network fetch resolves.
+// This module fills that specific gap: a per-channel (or per-conversation),
+// ordered snapshot of the last page or so of messages this device has
+// actually rendered, stored in SQLite (via the Tauri sql plugin, not
+// IndexedDB -- see `src-tauri/src/lib.rs`'s `MESSAGE_CACHE_DB_URL` for why
+// a *second*, differently-shaped local store rather than extending the
+// first one). `ChatArea.svelte` and `DMChatArea.svelte` each write to their
+// own half of this module opportunistically, every time they finish
+// rendering a page with everything decrypted, and read from it the instant
+// a channel/conversation is opened, before the network fetch resolves.
+//
+// Channels and DMs get separate tables (`cached_channel_messages` /
+// `cached_conversation_messages`) rather than one shared table, because
+// their source rows genuinely differ in shape: a channel message carries a
+// sender's server-wide `nickname`/`avatar_url`/`patron_tier`, while a DM
+// message (`ConversationMessage` in `lib/conversations.ts`) carries none of
+// that -- there's no "nickname in this channel" concept for a DM -- nor
+// does it ever carry `updated_at` (DMs have no edit feature yet). Forcing
+// both into one table would mean either fabricating values for the half
+// that doesn't have them or widening every column to nullable for no
+// benefit; two narrow tables keep each shape honest. Both tables live in
+// the same database and under the same derived key, though, since this is
+// still conceptually one "local fast-start cache" with one clearing action.
 //
 // Same trade as `message-history.ts`, same mitigation: content is
 // encrypted under a key derived from this device's own long-term identity
@@ -52,6 +67,13 @@ const DB_URL = 'sqlite:message-cache.db';
  * last time", not unbounded scrollback. Matches `PAGE_SIZE` in
  * `ChatArea.svelte`/`messages.rs` for a single page's worth. */
 const MAX_CACHED_PER_CHANNEL = 50;
+
+/** Same idea as `MAX_CACHED_PER_CHANNEL`, for DM conversations. Matches
+ * `PAGE_SIZE` in `DMChatArea.svelte`/`conversations.rs`. Kept as its own
+ * constant (even though it's the same number today) since the two page
+ * sizes are defined independently server-side and have no reason to be
+ * forced to match forever. */
+const MAX_CACHED_PER_CONVERSATION = 50;
 
 /** One message as this cache stores (and returns) it -- a trimmed-down
  * version of `Message` from `lib/messages.ts` covering only what's needed
@@ -88,6 +110,34 @@ interface StoredRow {
   created_at: string;
   is_edited: number;
   updated_at: string | null;
+}
+
+/** One DM message as this cache stores (and returns) it -- a trimmed-down
+ * version of `ConversationMessage` from `lib/conversations.ts`, the DM
+ * counterpart to `CachedMessage` above. Deliberately excludes attachment
+ * fields for the same reason `CachedMessage` does (see its doc comment),
+ * and has no `nickname`/`avatar_url`/`patron_tier`/`updated_at` because
+ * `ConversationMessage` itself has none -- see this module's header
+ * comment for why channels and DMs get separate shapes here. */
+export interface CachedDmMessage {
+  id: string;
+  conversation_id: string;
+  user_id: string;
+  username: string;
+  content: string;
+  created_at: string;
+  is_edited: boolean;
+}
+
+interface StoredDmRow {
+  id: string;
+  conversation_id: string;
+  user_id: string;
+  username: string;
+  content: string;
+  nonce: string;
+  created_at: string;
+  is_edited: number;
 }
 
 let dbPromise: Promise<import('@tauri-apps/plugin-sql').default> | null = null;
@@ -127,7 +177,7 @@ function encryptContent(content: string, key: Uint8Array): { content: string; no
   return { content: b64(ciphertextBytes), nonce: b64(nonceBytes) };
 }
 
-function decryptContent(row: StoredRow, key: Uint8Array): string | null {
+function decryptContent(row: { content: string; nonce: string }, key: Uint8Array): string | null {
   try {
     const plaintextBytes = sodium.crypto_secretbox_open_easy(fromB64(row.content), fromB64(row.nonce), key);
     return sodium.to_string(plaintextBytes);
@@ -218,16 +268,86 @@ export async function deleteCachedChannelMessage(messageId: string): Promise<voi
   }
 }
 
-/** Wipes this device's entire local message cache -- wired into the same
- * "clear message history on this device" action in `AccountSettings.svelte`
- * as `message-history.ts`'s `clearMessageHistoryCache`, so that one control
- * clears both local stores together rather than leaving this one behind.
- * Does not touch any other device, and does not delete anything
- * server-side -- this cache never had a server-side copy to begin with. */
+/** Returns a conversation's cached DM messages, oldest first. DM
+ * counterpart to `getCachedChannelMessages` -- see its doc comment, which
+ * applies here unchanged. */
+export async function getCachedConversationMessages(conversationId: string): Promise<CachedDmMessage[]> {
+  try {
+    const db = await openDb();
+    const rows = await db.select<StoredDmRow[]>(
+      'SELECT * FROM cached_conversation_messages WHERE conversation_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2',
+      [conversationId, MAX_CACHED_PER_CONVERSATION]
+    );
+    const key = await deriveCacheKey();
+    const out: CachedDmMessage[] = [];
+    for (const row of rows) {
+      const content = decryptContent(row, key);
+      if (content === null) continue;
+      out.push({
+        id: row.id,
+        conversation_id: row.conversation_id,
+        user_id: row.user_id,
+        username: row.username,
+        content,
+        created_at: row.created_at,
+        is_edited: row.is_edited !== 0,
+      });
+    }
+    out.reverse(); // rows came back newest-first; callers want oldest-first
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/** Replaces a conversation's cached DM snapshot with `messages`. DM
+ * counterpart to `cacheChannelMessages` -- see its doc comment, which
+ * applies here unchanged. */
+export async function cacheConversationMessages(conversationId: string, messages: CachedDmMessage[]): Promise<void> {
+  try {
+    const db = await openDb();
+    const key = await deriveCacheKey();
+    const toKeep = messages.slice(-MAX_CACHED_PER_CONVERSATION);
+    await db.execute('DELETE FROM cached_conversation_messages WHERE conversation_id = $1', [conversationId]);
+    for (const m of toKeep) {
+      const { content, nonce } = encryptContent(m.content, key);
+      await db.execute(
+        `INSERT INTO cached_conversation_messages
+          (id, conversation_id, user_id, username, content, nonce, created_at, is_edited)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [m.id, conversationId, m.user_id, m.username, content, nonce, m.created_at, m.is_edited ? 1 : 0]
+      );
+    }
+  } catch (err) {
+    console.warn('Failed to update the local message cache for this conversation (fast-start next time will fall back to a network fetch):', err);
+  }
+}
+
+/** Removes one cached DM message. DM counterpart to
+ * `deleteCachedChannelMessage` -- kept for API symmetry and for whenever
+ * DMs grow a delete feature server-side (see `routes/conversations.rs`,
+ * which has none today); nothing calls this yet. */
+export async function deleteCachedConversationMessage(messageId: string): Promise<void> {
+  try {
+    const db = await openDb();
+    await db.execute('DELETE FROM cached_conversation_messages WHERE id = $1', [messageId]);
+  } catch {
+    /* best-effort, see doc comment above */
+  }
+}
+
+/** Wipes this device's entire local message cache -- both the channel and
+ * the DM tables -- wired into the same "clear message history on this
+ * device" action in `AccountSettings.svelte` as `message-history.ts`'s
+ * `clearMessageHistoryCache`, so that one control clears every local store
+ * together rather than leaving any of them behind. Does not touch any
+ * other device, and does not delete anything server-side -- this cache
+ * never had a server-side copy to begin with. */
 export async function clearMessageCache(): Promise<void> {
   try {
     const db = await openDb();
     await db.execute('DELETE FROM cached_channel_messages', []);
+    await db.execute('DELETE FROM cached_conversation_messages', []);
   } catch {
     /* best-effort, see doc comment above */
   }

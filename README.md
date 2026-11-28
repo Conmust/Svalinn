@@ -142,7 +142,7 @@ Not basic dignity.
 | Anonymous signup-count public dashboard | ✅ Working |
 | Anonymous patron-tier payments (RFC 9474 blind RSA tokens) | ✅ Working |
 | Svalinn Gauge (RAM/CPU indicator) | ✅ Working |
-| Local SQLite message cache for offline/fast-start (channels) | ✅ Working |
+| Local SQLite message cache for offline/fast-start (channels and DMs) | ✅ Working |
 | Tauri mobile scaffolding + responsive layout | 🟡 Scaffolded, not a shipping mobile app |
 | Windows/macOS/Linux desktop builds | 🟡 Buildable; no published release artifacts yet |
 
@@ -154,7 +154,6 @@ These are deliberately out of scope for now, to keep the core tight:
 - Web app
 - Screen sharing
 - Group video calls beyond 1:1 (voice channels support many people; video calling is currently 1:1)
-- Local SQLite message cache for DMs (channels have one; see the table above)
 - Bot ecosystem / webhooks
 - Animated stickers
 - Public server discovery
@@ -630,14 +629,13 @@ Color is used sparingly. Frost blue is reserved for active states, unread indica
 - Email privacy, disposable-domain blocking, ban-evasion defense
 - Anonymous signup stats dashboard
 - Anonymous patron payments via blind RSA tokens
-- Local SQLite message cache for channels (offline/fast-start)
+- Local SQLite message cache for channels and DMs (offline/fast-start)
+- Better moderation tooling (audit logs)
 - CI: unit tests, type-check/build, full e2e suite, CodeQL
 - Self-hosting documentation (Docker Compose stack, reverse proxy, backups, upgrades, hardening — see [docs/self-hosting.md](docs/self-hosting.md))
 
 ### Next — Community Foundations
 
-- Local message cache for DMs (channels are covered; see above)
-- Better moderation tooling (audit logs)
 - Screen sharing
 - Desktop packaging and published release builds for Windows/macOS/Linux
 - Published, methodologically documented performance benchmarks

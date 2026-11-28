@@ -21,6 +21,7 @@
   } from '../lib/crypto';
   import { encryptMessage, decryptMessage, RatchetNotSupportedError, b64, fromB64, type RatchetEnvelope } from '../lib/ratchet';
   import { getCachedPlaintext, cachePlaintext } from '../lib/message-history';
+  import { getCachedConversationMessages, cacheConversationMessages, type CachedDmMessage } from '../lib/message-cache';
   import { activeDeviceKeypair, deviceEncryptionReady } from '../lib/recovery';
   import { fetchParticipantDevices, type ParticipantDevice } from '../lib/devices';
   import { uploadFile } from '../lib/messages';
@@ -369,6 +370,50 @@
     }
   }
 
+  // Opportunistically persists this page to the local fast-start cache
+  // (`message-cache.ts`) once every ratchet-encrypted message in it has
+  // finished decrypting -- mirrors `ChatArea.svelte`'s equivalent block,
+  // see its comment for the full reasoning. Gated on "every ratchet
+  // decrypt has settled" (not just "no longer loading") specifically to
+  // avoid ever writing one of the transient placeholders below into the
+  // cache as if it were real content -- `RATCHET_DECRYPTING_PLACEHOLDER`
+  // most of all, since persisting that would mean a later fast-start shows
+  // "Decrypting..." forever for a message this device could actually read.
+  $: {
+    const forConversation = conversationId;
+    const allSettled = rawMessages.every(m => {
+      if (!m.is_encrypted) return true;
+      if (m.content !== null && m.content !== undefined) return true; // legacy, decrypted synchronously
+      const recipients = Array.isArray(m.recipients) ? m.recipients : [];
+      const mine = myDeviceId ? recipients.find(r => r.device_id === myDeviceId) : undefined;
+      if (!mine?.ratchet_header_json) return true; // no async decrypt in flight for this one
+      return ratchetDecryptState[m.id]?.status === 'done';
+    });
+    if (allSettled && rawMessages.length > 0) {
+      const cacheable: CachedDmMessage[] = [];
+      for (const m of messages) {
+        if (
+          typeof m.displayContent === 'string' &&
+          m.displayContent !== DECRYPT_FAILED_PLACEHOLDER &&
+          m.displayContent !== SENT_BEFORE_DEVICE_ADDED_PLACEHOLDER &&
+          m.displayContent !== UNEXPECTED_MESSAGE_ERROR_PLACEHOLDER &&
+          m.displayContent !== RATCHET_DECRYPTING_PLACEHOLDER
+        ) {
+          cacheable.push({
+            id: m.id,
+            conversation_id: forConversation,
+            user_id: m.user_id,
+            username: m.username,
+            content: m.displayContent,
+            created_at: m.created_at,
+            is_edited: m.is_edited,
+          });
+        }
+      }
+      void cacheConversationMessages(forConversation, cacheable);
+    }
+  }
+
   // Kicks off `ensureRatchetMessageDecrypted` for any ratchet-encrypted
   // message not yet attempted. Gated on `participantDevices` actually
   // being loaded (needed to resolve a sender's device id -- see that
@@ -604,6 +649,32 @@
     loading = true;
     hasMore = false;
     try {
+      // Seed from the local fast-start cache first -- before this even
+      // waits on a ready device keypair, let alone the network -- so
+      // switching into a conversation (or opening the app offline) shows
+      // its last known history immediately instead of a blank panel. The
+      // real fetch below always overwrites this the moment it resolves;
+      // see `message-cache.ts`'s header comment for the full design.
+      // Rendered with `is_encrypted: false` since the cache only ever
+      // holds already-decrypted plaintext (see `cacheConversationMessages`'
+      // caller below) -- there's nothing left here for `toDisplayMessage`
+      // to decrypt.
+      const cached = await getCachedConversationMessages(forConversation);
+      if (forConversation !== conversationId) return;
+      if (cached.length > 0) {
+        rawMessages = cached.map((m): ConversationMessage => ({
+          id: m.id,
+          conversation_id: m.conversation_id,
+          user_id: m.user_id,
+          username: m.username,
+          content: m.content,
+          created_at: m.created_at,
+          is_edited: m.is_edited,
+          is_encrypted: false,
+        }));
+        await scrollToBottom(true);
+      }
+
       // Wait for this device's own id before fetching: without it, every
       // fan-out message in the page would come back with no ciphertext at
       // all (same as an unrecognized device id -- see `HistoryQuery`),
