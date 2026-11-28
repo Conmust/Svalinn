@@ -5,6 +5,7 @@
   import QRCode from 'qrcode';
   import { fetchMyDevices, removeDevice, renameDevice, type MyDevice } from '../lib/devices';
   import { clearMessageHistoryCache } from '../lib/message-history';
+  import { clearMessageCache } from '../lib/message-cache';
   import { hasNotificationPermission, notificationsSupported, requestNotificationPermission } from '../lib/notifications';
   import { updateMyAvatar, updateMyBadgeEmblem, allowedEmblems, PATRON_TIERS, type PatronTier } from '../lib/users';
   import { uploadFile } from '../lib/messages';
@@ -272,6 +273,12 @@
     historyCleared = false;
     try {
       await clearMessageHistoryCache();
+      // The fast-start/offline channel-message cache (lib/message-cache.ts)
+      // is a second, separately-stored local cache with the exact same
+      // "plaintext persists on this device until explicitly cleared" trade
+      // -- see its header comment -- so this one control clears both
+      // rather than leaving one of the two behind.
+      await clearMessageCache();
       historyCleared = true;
     } catch (err: any) {
       historyClearError = err.message || 'Failed to clear the local message history cache';

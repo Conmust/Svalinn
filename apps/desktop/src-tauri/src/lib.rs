@@ -4,12 +4,61 @@ mod gauge;
 #[cfg(desktop)]
 use tauri::Manager;
 
+/// The one migration the local message cache (`lib/message-cache.ts`) needs
+/// so far: a per-device, per-channel table of already-decrypted messages,
+/// kept for instant "fast-start" rendering and basic offline browsing --
+/// see that file's header comment for what it does and doesn't store (the
+/// `content` column is itself encrypted at the application layer before it
+/// ever reaches this table, the same way `message-history.ts` encrypts
+/// before writing to IndexedDB; this plugin and this migration only see
+/// ciphertext). `content`/`nonce` TEXT rather than BLOB because the JS side
+/// already deals in base64 strings everywhere else in this codebase
+/// (`ratchet.ts`'s `b64`/`fromB64`) -- keeping that convention here avoids
+/// introducing a second encoding just for this one table.
+const MESSAGE_CACHE_DB_URL: &str = "sqlite:message-cache.db";
+
+fn message_cache_migrations() -> Vec<tauri_plugin_sql::Migration> {
+    vec![tauri_plugin_sql::Migration {
+        version: 1,
+        description: "create cached_channel_messages",
+        sql: r#"
+            CREATE TABLE cached_channel_messages (
+                id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                username TEXT NOT NULL,
+                nickname TEXT,
+                avatar_url TEXT,
+                patron_tier TEXT,
+                content TEXT NOT NULL,
+                nonce TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                is_edited INTEGER NOT NULL,
+                updated_at TEXT
+            );
+            CREATE INDEX idx_cached_channel_messages_channel
+                ON cached_channel_messages (channel_id, created_at DESC, id DESC);
+        "#,
+        kind: tauri_plugin_sql::MigrationKind::Up,
+    }]
+}
+
 /// Shared entry point for every Tauri target (desktop binary and, once
 /// `tauri android init` / `tauri ios init` have been run on a machine with
 /// the relevant SDKs, the generated mobile app shells call this too).
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
+
+    // The local message cache's SQLite store (see `MESSAGE_CACHE_DB_URL`'s
+    // doc comment above). Meaningful on mobile too -- it's not a
+    // desktop-specific feature like the gauge or single-instance guard
+    // below -- so, like notifications, it's registered unconditionally.
+    let builder = builder.plugin(
+        tauri_plugin_sql::Builder::new()
+            .add_migrations(MESSAGE_CACHE_DB_URL, message_cache_migrations())
+            .build(),
+    );
 
     // Desktop-only, and registered FIRST per the plugin's own setup
     // instructions. Without this, launching the app a second time (two

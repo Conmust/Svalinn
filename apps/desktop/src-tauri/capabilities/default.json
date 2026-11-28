@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Capabilities for the main Svalinn window.",
   "windows": ["main"],
-  "permissions": ["core:default", "notification:default"]
+  "permissions": ["core:default", "notification:default", "sql:default", "sql:allow-execute"]
 }
