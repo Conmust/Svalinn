@@ -17,11 +17,17 @@
 // local listeners exactly as a real relayed server message would.
 import { describe, expect, it, beforeEach } from 'vitest';
 import { wsClient } from './websocket';
-import { callState, initCallSignaling } from './calls';
+import { callState, peerSharingScreen, initCallSignaling } from './calls';
 
 function snapshot() {
   let value: any;
   callState.subscribe((s) => (value = s))();
+  return value;
+}
+
+function peerSharingSnapshot() {
+  let value: boolean = false;
+  peerSharingScreen.subscribe((s) => (value = s))();
   return value;
 }
 
@@ -31,6 +37,7 @@ describe('call signaling is scoped to the actual call peer', () => {
     (wsClient as unknown as { listeners: Map<string, Set<unknown>> }).listeners = new Map();
     initCallSignaling();
     callState.set({ status: 'idle', peerId: null, peerUsername: null, withVideo: true, endReason: null });
+    peerSharingScreen.set(false);
   });
 
   it('ignores a call-hangup from someone other than the current peer', () => {
@@ -68,5 +75,26 @@ describe('call signaling is scoped to the actual call peer', () => {
 
     wsClient.emit('call-accept', { from_user: 'bob' });
     expect(snapshot().status).toBe('connecting');
+  });
+
+  // Same authorization gap, same fix, for the screen-share signals: the
+  // server's relay check only confirms a shared DM exists, not that
+  // `from_user` is who this call is actually with, so a non-peer DM
+  // contact could otherwise flip `peerSharingScreen` (and the "X is
+  // sharing their screen" banner it drives) for a call they're not on.
+  it('ignores screen-share-start/-stop from a non-peer', () => {
+    callState.set({ status: 'connected', peerId: 'bob', peerUsername: 'Bob', withVideo: true, endReason: null });
+
+    wsClient.emit('screen-share-start', { from_user: 'eve' });
+    expect(peerSharingSnapshot()).toBe(false);
+
+    wsClient.emit('screen-share-start', { from_user: 'bob' });
+    expect(peerSharingSnapshot()).toBe(true);
+
+    wsClient.emit('screen-share-stop', { from_user: 'eve' });
+    expect(peerSharingSnapshot()).toBe(true); // unaffected by the non-peer
+
+    wsClient.emit('screen-share-stop', { from_user: 'bob' });
+    expect(peerSharingSnapshot()).toBe(false);
   });
 });
