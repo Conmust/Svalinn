@@ -18,29 +18,55 @@ use tauri::Manager;
 const MESSAGE_CACHE_DB_URL: &str = "sqlite:message-cache.db";
 
 fn message_cache_migrations() -> Vec<tauri_plugin_sql::Migration> {
-    vec![tauri_plugin_sql::Migration {
-        version: 1,
-        description: "create cached_channel_messages",
-        sql: r#"
-            CREATE TABLE cached_channel_messages (
-                id TEXT PRIMARY KEY,
-                channel_id TEXT NOT NULL,
-                user_id TEXT NOT NULL,
-                username TEXT NOT NULL,
-                nickname TEXT,
-                avatar_url TEXT,
-                patron_tier TEXT,
-                content TEXT NOT NULL,
-                nonce TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                is_edited INTEGER NOT NULL,
-                updated_at TEXT
-            );
-            CREATE INDEX idx_cached_channel_messages_channel
-                ON cached_channel_messages (channel_id, created_at DESC, id DESC);
-        "#,
-        kind: tauri_plugin_sql::MigrationKind::Up,
-    }]
+    vec![
+        tauri_plugin_sql::Migration {
+            version: 1,
+            description: "create cached_channel_messages",
+            sql: r#"
+                CREATE TABLE cached_channel_messages (
+                    id TEXT PRIMARY KEY,
+                    channel_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    nickname TEXT,
+                    avatar_url TEXT,
+                    patron_tier TEXT,
+                    content TEXT NOT NULL,
+                    nonce TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    is_edited INTEGER NOT NULL,
+                    updated_at TEXT
+                );
+                CREATE INDEX idx_cached_channel_messages_channel
+                    ON cached_channel_messages (channel_id, created_at DESC, id DESC);
+            "#,
+            kind: tauri_plugin_sql::MigrationKind::Up,
+        },
+        // DM counterpart to `cached_channel_messages` above -- its own
+        // table rather than a shared one, since a DM message (see
+        // `lib/conversations.ts`'s `ConversationMessage`) carries no
+        // nickname/avatar/patron-tier/updated_at at all. See
+        // `message-cache.ts`'s header comment for the full reasoning.
+        tauri_plugin_sql::Migration {
+            version: 2,
+            description: "create cached_conversation_messages",
+            sql: r#"
+                CREATE TABLE cached_conversation_messages (
+                    id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    nonce TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    is_edited INTEGER NOT NULL
+                );
+                CREATE INDEX idx_cached_conversation_messages_conversation
+                    ON cached_conversation_messages (conversation_id, created_at DESC, id DESC);
+            "#,
+            kind: tauri_plugin_sql::MigrationKind::Up,
+        },
+    ]
 }
 
 /// Shared entry point for every Tauri target (desktop binary and, once
