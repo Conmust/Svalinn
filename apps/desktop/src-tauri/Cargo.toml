@@ -23,6 +23,7 @@ serde_json = "1.0"
 # `lib/notifications.ts`). Works on both desktop and mobile, unlike
 # single-instance below, so it's registered unconditionally in lib.rs.
 tauri-plugin-notification = "2"
+tauri-plugin-sql = { version = "2.6.0", features = ["sqlite"] }
 
 # The process-tree RAM/CPU gauge is a desktop-only feature; it's meaningless
 # on mobile (no equivalent OS process tree to walk) and sysinfo's "system"

@@ -29,6 +29,7 @@
   import { withTimeout, TimeoutError } from '../lib/timeout';
   import { encryptMessage, decryptMessage, RatchetNotSupportedError, b64, fromB64, type RatchetEnvelope } from '../lib/ratchet';
   import { getCachedPlaintext, cachePlaintext, deleteCachedPlaintext } from '../lib/message-history';
+  import { getCachedChannelMessages, cacheChannelMessages, deleteCachedChannelMessage, type CachedMessage } from '../lib/message-cache';
   import { fetchServerMembers, type Member } from '../lib/members';
   import { extractMentionedUsernames } from '../lib/mentions';
   import { notifyTypingInChannel, TypingTracker } from '../lib/typing';
@@ -306,6 +307,52 @@
     }
   }
 
+  // Opportunistically keeps `lib/message-cache.ts`'s fast-start/offline
+  // cache up to date with this channel's resolved messages. Gated on
+  // every ratchet-encrypted message in the current page having finished
+  // its async decrypt attempt, so a transient "Decrypting…" placeholder
+  // never gets written as if it were real content, overwriting whatever
+  // good content was cached from a previous, fully-settled run. The write
+  // itself is a full per-channel replace (see that module), so re-running
+  // this after nothing has actually changed is harmless, just redundant.
+  $: {
+    const forChannel = channelId;
+    const allSettled = rawMessages.every(m => {
+      if (!m.is_encrypted) return true;
+      const recipients = Array.isArray(m.recipients) ? m.recipients : [];
+      const mine = myDeviceId ? recipients.find(r => r.device_id === myDeviceId) : undefined;
+      if (!mine?.ratchet_header_json) return true; // non-ratchet path decrypts synchronously above
+      return ratchetDecryptState[m.id]?.status === 'done';
+    });
+    if (allSettled && rawMessages.length > 0) {
+      const cacheable: CachedMessage[] = [];
+      for (const m of messages) {
+        if (
+          typeof m.content === 'string' &&
+          m.content !== DECRYPT_FAILED_PLACEHOLDER &&
+          m.content !== SENT_BEFORE_DEVICE_ADDED_PLACEHOLDER &&
+          m.content !== UNEXPECTED_MESSAGE_ERROR_PLACEHOLDER &&
+          m.content !== RATCHET_DECRYPTING_PLACEHOLDER
+        ) {
+          cacheable.push({
+            id: m.id,
+            channel_id: forChannel,
+            user_id: m.user_id,
+            username: m.username,
+            nickname: m.nickname ?? null,
+            avatar_url: m.avatar_url ?? null,
+            patron_tier: m.patron_tier ?? null,
+            content: m.content,
+            created_at: m.created_at,
+            is_edited: m.is_edited,
+            updated_at: m.updated_at ?? null,
+          });
+        }
+      }
+      void cacheChannelMessages(forChannel, cacheable);
+    }
+  }
+
   // Kicks off `ensureRatchetMessageDecrypted` for any ratchet-encrypted
   // message not yet attempted. Gated on `channelMemberDevices` actually
   // being loaded (needed to resolve a sender's device id), same as
@@ -575,6 +622,7 @@
         if (pinnedMessages) pinnedMessages = pinnedMessages.filter(x => x.id !== m.id);
         await deleteCachedPlaintext(m.id);
         await deleteCachedPlaintext(`${m.id}:attachment-key`);
+        await deleteCachedChannelMessage(m.id);
       }
     });
   }
@@ -643,6 +691,7 @@
       await deleteMessage(m.id);
       await deleteCachedPlaintext(m.id);
       await deleteCachedPlaintext(`${m.id}:attachment-key`);
+      await deleteCachedChannelMessage(m.id);
       rawMessages = rawMessages.filter(x => x.id !== m.id);
     });
   }
@@ -826,6 +875,7 @@
   function onMessageDeleted(data: { message_id: string }) {
     rawMessages = rawMessages.filter(m => m.id !== data.message_id);
     if (pinnedMessages) pinnedMessages = pinnedMessages.filter(m => m.id !== data.message_id);
+    void deleteCachedChannelMessage(data.message_id);
   }
 
   function onMessageUpdated(data: Message) {
@@ -928,6 +978,35 @@
     const forChannel = channelId;
     loading = true;
     hasMore = false;
+
+    // Fast-start: render this channel's last known-good snapshot
+    // immediately, before the network fetch below even starts, rather
+    // than a blank panel until it resolves (or forever, if there's no
+    // network at all right now). The real fetch, once it completes,
+    // always replaces this with the authoritative server copy -- this is
+    // purely a "something to look at in the meantime" layer. See
+    // `lib/message-cache.ts`'s header comment for the full design.
+    const cached = await getCachedChannelMessages(forChannel);
+    if (forChannel !== channelId) return;
+    if (cached.length > 0) {
+      rawMessages = cached.map((m): Message => ({
+        id: m.id,
+        channel_id: m.channel_id,
+        user_id: m.user_id,
+        username: m.username,
+        nickname: m.nickname,
+        avatar_url: m.avatar_url,
+        patron_tier: m.patron_tier ?? undefined,
+        content: m.content,
+        created_at: m.created_at,
+        is_edited: m.is_edited,
+        updated_at: m.updated_at,
+        is_locked: false,
+        is_encrypted: false,
+      }));
+      await scrollToBottom(true);
+    }
+
     try {
       // Wait for this device's own id before fetching: without it, every
       // fan-out message in the page would come back with no ciphertext at
