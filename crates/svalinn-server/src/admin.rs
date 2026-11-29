@@ -7,13 +7,14 @@
 //!   cargo run -p svalinn-server --bin svalinn-admin -- create-user <username> <email> <password> [--site-owner]
 //!   cargo run -p svalinn-server --bin svalinn-admin -- set-site-owner <email-or-username>
 //!   cargo run -p svalinn-server --bin svalinn-admin -- remove-site-owner <email-or-username>
+//!   cargo run -p svalinn-server --bin svalinn-admin -- create-invoice <email-or-username> <amount-usd> <days-until-due> <duration-days> <description...>
 //!
 //! Banning takes effect immediately: the database notifies running servers,
 //! which close the user's connections, and every request checks the ban.
 //!
 //! **On the `println!("... {username} <{email}> ...")`-style confirmations
 //! throughout this file:** CodeQL flags each one as "cleartext logging of
-//! sensitive information" (nine alerts). This is a judgment call, not a
+//! sensitive information" (ten alerts, as of `create-invoice`). This is a judgment call, not a
 //! clear-cut false positive the way the path/token ones elsewhere in this
 //! codebase are -- usernames and emails genuinely are PII, and they do get
 //! printed. But the risk profile is different from a server logging a
