@@ -214,13 +214,22 @@ it's billed by hand once you've negotiated the deal, with Stripe's own
 Invoicing:
 
 ```sh
-cargo run -p svalinn-server --bin svalinn-admin -- \
-  create-invoice alice@example.com 2400 14 365 "Enterprise plan, 12 months"
-#                ^email/username    ^$   ^   ^   ^description
-#                                   |    |   duration: days the grant lasts
-#                                   |    days until the invoice is due
-#                                   amount in dollars
+docker compose -f deploy/docker-compose.prod.yml exec server \
+  /app/svalinn-admin create-invoice alice@example.com 2400 14 365 "Enterprise plan, 12 months"
+#                                   ^email/username    ^$   ^   ^   ^description
+#                                                       |    |   duration: days the grant lasts
+#                                                       |    days until the invoice is due
+#                                                       amount in dollars
 ```
+
+(`svalinn-admin` is baked into the same image as the server — see the
+Dockerfile — so there's no separate build step; this runs it inside the
+already-running `server` container. Every other `svalinn-admin` command —
+`ban`, `create-user`, `set-site-owner`, etc. — works the same way, just
+swap the subcommand and arguments. If you're running the server with
+`cargo run` directly on the host instead of Docker Compose, during local
+development, use `cargo run -p svalinn-server --bin svalinn-admin --
+create-invoice ...` instead.)
 
 This creates (and has Stripe email) a hosted invoice for the customer to
 pay by card — nothing is granted yet. Once Stripe confirms payment, the
