@@ -175,17 +175,46 @@ pub async fn webhook(
 
     let event = stripe::verify_webhook(&body, signature)?;
 
+    handle_event(&db, &event).await
+}
+
+/// Dispatches one already-verified Stripe event. Split out from `webhook`
+/// so it can be exercised directly in tests without having to forge a
+/// valid HMAC signature.
+async fn handle_event(db: &Database, event: &serde_json::Value) -> Result<&'static str, AppError> {
+    // Stripe doesn't guarantee exactly-once delivery -- the same event id
+    // can arrive twice (a retry after we 2xx'd too slowly, a deliberate
+    // redelivery from the Dashboard, etc.). `apply_subscription_update`/
+    // `apply_subscription_cancellation` are naturally idempotent (they set
+    // an absolute state), but `apply_invoice_payment` extends an expiry
+    // additively, so reprocessing a duplicate would double-grant the paid
+    // period. Recording every event id we've handled, and skipping (not
+    // erroring -- Stripe should stop retrying) anything already recorded,
+    // makes every handler here safe against redelivery, present and future.
+    if let Some(event_id) = event.get("id").and_then(|v| v.as_str()) {
+        let inserted = sqlx::query(
+            "INSERT INTO processed_stripe_events (event_id) VALUES ($1) ON CONFLICT DO NOTHING",
+        )
+        .bind(event_id)
+        .execute(&db.pool)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        if inserted.rows_affected() == 0 {
+            return Ok("ok"); // already processed this exact event
+        }
+    }
+
     let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or_default();
     let object = event.get("data").and_then(|d| d.get("object"));
 
     match event_type {
         "customer.subscription.created" | "customer.subscription.updated" => {
             let Some(object) = object else { return Ok("ignored") };
-            apply_subscription_update(&db, object).await?;
+            apply_subscription_update(db, object).await?;
         }
         "customer.subscription.deleted" => {
             let Some(object) = object else { return Ok("ignored") };
-            apply_subscription_cancellation(&db, object).await?;
+            apply_subscription_cancellation(db, object).await?;
         }
         "invoice.paid" => {
             // Fires for every paid invoice, including a subscription's own
@@ -196,7 +225,7 @@ pub async fn webhook(
             // `apply_invoice_payment` no-ops for those and only grants
             // anything for an invoice `svalinn-admin create-invoice` made.
             let Some(object) = object else { return Ok("ignored") };
-            apply_invoice_payment(&db, object).await?;
+            apply_invoice_payment(db, object).await?;
         }
         _ => {
             // Everything else (invoice.payment_failed, payment_intent.*,
@@ -418,6 +447,30 @@ mod tests {
                 "duration_days": duration_days.to_string(),
             }
         })
+    }
+
+    #[tokio::test]
+    async fn redelivering_the_same_invoice_paid_event_does_not_double_grant() {
+        let db = test_db().await;
+        let user_id = create_user(&db, "free", None).await;
+        let event_id = format!("evt_test_{user_id}");
+        let event = json!({
+            "id": event_id,
+            "type": "invoice.paid",
+            "data": {"object": paid_invoice_object(user_id, "enterprise", 365)},
+        });
+
+        handle_event(&db, &event).await.expect("first delivery should succeed");
+        handle_event(&db, &event).await.expect("redelivery should be a safe no-op, not an error");
+
+        let (tier, expires_at) = tier_and_expiry(&db, user_id).await;
+        assert_eq!(tier, "enterprise");
+        let expires_at = expires_at.expect("expected an expiry to be set");
+        let expected = chrono::Utc::now() + chrono::Duration::days(365);
+        assert!(
+            (expires_at - expected).num_minutes().abs() < 5,
+            "redelivery stacked a second grant: expiry {expires_at} should still be ~365 days out, not ~730"
+        );
     }
 
     #[tokio::test]
