@@ -637,7 +637,7 @@ Color is used sparingly. Frost blue is reserved for active states, unread indica
 
 ### Next — Community Foundations
 
-- Screen sharing
+- Screen sharing — Done (2026-11-28)
 - Desktop packaging and published release builds for Windows/macOS/Linux
 
 ### Later — Sustainability
