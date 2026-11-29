@@ -55,6 +55,21 @@ fn price_cents_for(tier: &str) -> Option<u32> {
     Some(std::env::var(var).ok().and_then(|v| v.parse().ok()).unwrap_or(default))
 }
 
+/// A pre-created Stripe Price id for this tier, if the operator set one
+/// (`STRIPE_PATRON_PRICE_ID` / `STRIPE_GUILD_PRICE_ID`). Only a Price
+/// attached to a real Product can carry a tax code, so this is how an
+/// operator who's set up Stripe Tax gets correct classification instead of
+/// `create_checkout_session`'s inline-price fallback. Unset by default --
+/// nothing here requires touching the Stripe Dashboard.
+fn price_id_for(tier: &str) -> Option<String> {
+    let var = match tier {
+        "patron" => "STRIPE_PATRON_PRICE_ID",
+        "guild" => "STRIPE_GUILD_PRICE_ID",
+        _ => return None,
+    };
+    std::env::var(var).ok().filter(|v| !v.trim().is_empty())
+}
+
 fn currency() -> String {
     std::env::var("STRIPE_CURRENCY").unwrap_or_else(|_| "usd".into())
 }
@@ -117,12 +132,14 @@ pub async fn create_checkout(
     };
 
     let app_url = public_app_url();
+    let price_id = price_id_for(&payload.tier);
     let session = stripe::create_checkout_session(
         &customer_id,
         user_id,
         &payload.tier,
         unit_amount_cents,
         &currency(),
+        price_id.as_deref(),
         &format!("{app_url}/?billing=success"),
         &format!("{app_url}/?billing=cancel"),
     )

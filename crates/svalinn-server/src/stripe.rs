@@ -18,6 +18,16 @@
 //! price (see the whitepaper: "Custom") and is deliberately not offered
 //! through Checkout -- it stays on the existing manual blind-token-receipt
 //! path.
+//!
+//! `create_checkout_session` prefers a pre-created Stripe Price
+//! (`STRIPE_PATRON_PRICE_ID` / `STRIPE_GUILD_PRICE_ID`) when one is set,
+//! since only a Price attached to a real Product can carry a `tax_code`
+//! for Stripe Tax to classify correctly. A self-hoster who hasn't set up
+//! Stripe Tax (or hasn't created Products at all) still works with zero
+//! Dashboard setup: falling back to the original inline `price_data`,
+//! which now also tags its ad-hoc product with a tax code so automatic
+//! tax calculation (`automatic_tax[enabled]`, always on) still classifies
+//! it reasonably even without a persistent Product.
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -132,17 +142,23 @@ pub struct CheckoutSession {
     pub url: String,
 }
 
+/// The product tax code for the self-serve tiers: SaaS, personal use.
+/// Enterprise (negotiated, business use) gets the separate "business use"
+/// code where its invoice items are created -- see `create_invoice` below.
+const SELF_SERVE_TAX_CODE: &str = "txcd_10103000";
+
 /// Starts a subscription Checkout session for one of the self-serve tiers
-/// (patron/guild -- never enterprise, see module doc). Price is built
-/// inline via `price_data` rather than a pre-created Stripe Price object,
-/// so a self-hoster never has to touch the Stripe Dashboard to set this up
-/// -- the price just comes from `STRIPE_<TIER>_PRICE_CENTS`.
+/// (patron/guild -- never enterprise, see module doc). Automatic tax is
+/// always requested: harmless with no registrations on file yet (nothing
+/// is collected until one exists), and means tax starts working the
+/// moment a registration is added, with no further code or deploy needed.
 pub async fn create_checkout_session(
     customer_id: &str,
     user_id: uuid::Uuid,
     tier: &str,
     unit_amount_cents: u32,
     currency: &str,
+    price_id: Option<&str>,
     success_url: &str,
     cancel_url: &str,
 ) -> Result<CheckoutSession, BillingError> {
@@ -150,25 +166,39 @@ pub async fn create_checkout_session(
     let amount_str = unit_amount_cents.to_string();
     let product_name = format!("Svalinn {}", title_case(tier));
 
-    let body = post_form(
-        "/checkout/sessions",
-        &[
-            ("mode", "subscription"),
-            ("customer", customer_id),
-            ("success_url", success_url),
-            ("cancel_url", cancel_url),
-            ("line_items[0][quantity]", "1"),
-            ("line_items[0][price_data][currency]", currency),
-            ("line_items[0][price_data][unit_amount]", &amount_str),
-            ("line_items[0][price_data][recurring][interval]", "month"),
-            ("line_items[0][price_data][product_data][name]", &product_name),
-            ("metadata[user_id]", &user_id_str),
-            ("metadata[tier]", tier),
-            ("subscription_data[metadata][user_id]", &user_id_str),
-            ("subscription_data[metadata][tier]", tier),
-        ],
-    )
-    .await?;
+    let mut form: Vec<(&str, &str)> = vec![
+        ("mode", "subscription"),
+        ("customer", customer_id),
+        ("success_url", success_url),
+        ("cancel_url", cancel_url),
+        // Required for tax to be calculated at all; still inert with no
+        // registrations on the account (see this module's doc comment).
+        ("automatic_tax[enabled]", "true"),
+        // Checkout needs an address to resolve the customer's tax
+        // jurisdiction -- collect it every time rather than only when
+        // Stripe guesses one is needed.
+        ("billing_address_collection", "required"),
+        // Save that address back onto the Customer so a later Billing
+        // Portal update/renewal still has it without re-asking.
+        ("customer_update[address]", "auto"),
+        ("line_items[0][quantity]", "1"),
+        ("metadata[user_id]", &user_id_str),
+        ("metadata[tier]", tier),
+        ("subscription_data[metadata][user_id]", &user_id_str),
+        ("subscription_data[metadata][tier]", tier),
+    ];
+
+    if let Some(price_id) = price_id {
+        form.push(("line_items[0][price]", price_id));
+    } else {
+        form.push(("line_items[0][price_data][currency]", currency));
+        form.push(("line_items[0][price_data][unit_amount]", &amount_str));
+        form.push(("line_items[0][price_data][recurring][interval]", "month"));
+        form.push(("line_items[0][price_data][product_data][name]", &product_name));
+        form.push(("line_items[0][price_data][product_data][tax_code]", SELF_SERVE_TAX_CODE));
+    }
+
+    let body = post_form("/checkout/sessions", &form).await?;
 
     body.get("url")
         .and_then(|v| v.as_str())
