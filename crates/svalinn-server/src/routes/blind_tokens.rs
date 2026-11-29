@@ -233,16 +233,29 @@ pub async fn redeem(
         return Err(AppError::BadRequest("That token has already been redeemed".into()));
     }
 
-    // Only ever upgrades -- redeeming a "patron" token on an "enterprise"
-    // account shouldn't demote it.
+    // Never demotes -- redeeming a "patron" token on an "enterprise" account
+    // leaves it alone -- but DOES extend a same-tier redemption (a second
+    // manually-minted receipt for a patron who's renewing by whatever
+    // channel they originally paid through, same as the first one), rather
+    // than only firing on a strict upgrade. Every redemption, upgrade or
+    // renewal, sets `patron_tier_expires_at` to 30 days out -- the same
+    // column (and the same `billing_sweep` enforcement) a Stripe
+    // subscription uses, just extended by hand instead of by webhook.
+    // Stacks from whichever is later, current expiry or now, so redeeming
+    // a fresh receipt before the old one lapses adds 30 days on top rather
+    // than resetting the clock to a shorter window.
     sqlx::query(
         r#"
-        UPDATE users
-        SET patron_tier = $1
-        WHERE id = $2 AND $3 > (
-            SELECT CASE patron_tier WHEN 'free' THEN 0 WHEN 'patron' THEN 1 WHEN 'guild' THEN 2 WHEN 'enterprise' THEN 3 ELSE 0 END
+        WITH current AS (
+            SELECT patron_tier_expires_at,
+                   CASE patron_tier WHEN 'free' THEN 0 WHEN 'patron' THEN 1 WHEN 'guild' THEN 2 WHEN 'enterprise' THEN 3 ELSE 0 END AS rank
             FROM users WHERE id = $2
         )
+        UPDATE users
+        SET patron_tier = $1,
+            patron_tier_expires_at = GREATEST(COALESCE(current.patron_tier_expires_at, now()), now()) + interval '30 days'
+        FROM current
+        WHERE users.id = $2 AND $3 >= current.rank
         "#,
     )
     .bind(&payload.tier)
@@ -557,6 +570,53 @@ mod tests {
         let patron_tier: String =
             sqlx::query_scalar("SELECT patron_tier FROM users WHERE id = $1").bind(buyer).fetch_one(&db.pool).await.unwrap();
         assert_eq!(patron_tier, "enterprise", "a lower-tier token must not downgrade an existing higher tier");
+
+        cleanup_test_user(&db, owner).await;
+        cleanup_test_user(&db, buyer).await;
+    }
+
+    async fn redeem_one_receipt(db: &Database, buyer: Uuid, tier: &str) {
+        let receipt_token = mint_test_receipt(db, tier).await;
+        let (pk, blinding_result, serial) = client_blind(tier);
+        let sign_response = blind_sign(
+            State(db.clone()),
+            Json(BlindSignRequest {
+                tier: tier.into(),
+                receipt_token,
+                blinded_message: B64.encode(&blinding_result.blind_message),
+            }),
+        )
+        .await
+        .unwrap();
+        let blind_sig_bytes = B64.decode(&sign_response.0.blind_signature).unwrap();
+        let (prepared_message, signature) = client_finalize(&pk, &blinding_result, &serial, &blind_sig_bytes);
+        redeem(
+            State(db.clone()),
+            CurrentUser(buyer),
+            Json(RedeemRequest { tier: tier.into(), prepared_message: B64.encode(&prepared_message), signature: B64.encode(&signature) }),
+        )
+        .await
+        .expect("redeem should succeed");
+    }
+
+    #[tokio::test]
+    async fn redeeming_a_second_receipt_for_the_same_tier_extends_rather_than_resets_the_expiry() {
+        let db = test_db().await;
+        let owner = create_test_site_owner(&db).await;
+        let buyer = create_test_user(&db).await;
+
+        redeem_one_receipt(&db, buyer, "patron").await;
+        let first_expiry: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT patron_tier_expires_at FROM users WHERE id = $1").bind(buyer).fetch_one(&db.pool).await.unwrap();
+
+        redeem_one_receipt(&db, buyer, "patron").await;
+        let second_expiry: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT patron_tier_expires_at FROM users WHERE id = $1").bind(buyer).fetch_one(&db.pool).await.unwrap();
+
+        assert!(
+            second_expiry > first_expiry + chrono::Duration::days(29),
+            "a renewal (same tier, second receipt) must stack another ~30 days on top, not reset to a fresh 30 days from now"
+        );
 
         cleanup_test_user(&db, owner).await;
         cleanup_test_user(&db, buyer).await;
