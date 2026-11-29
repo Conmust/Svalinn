@@ -24,6 +24,7 @@
     BlindTokenError,
     type PendingToken,
   } from '../lib/blind-tokens';
+  import { startCheckout, openBillingPortalUrl, BillingError, type SelfServeTier } from '../lib/billing';
 
   const dispatch = createEventDispatcher();
 
@@ -91,6 +92,42 @@
   let mintTier: string = BLIND_TOKEN_TIERS[0];
   let mintBusy = false;
   let mintedReceipt: { tier: string; receipt_token: string } | null = null;
+
+  // Real (card, auto-renewing) subscriptions via Stripe -- see lib/billing.ts.
+  // Separate from the blind-token flow above: this identifies who's paying
+  // to Stripe, in exchange for renewing/lapsing on its own.
+  const SELF_SERVE_TIERS: SelfServeTier[] = ['patron', 'guild'];
+  let checkoutTier: SelfServeTier = 'patron';
+  let checkoutBusy = false;
+  let billingError = '';
+
+  async function beginCheckout() {
+    billingError = '';
+    checkoutBusy = true;
+    try {
+      const url = await startCheckout(checkoutTier);
+      window.open(url, '_blank');
+    } catch (err) {
+      billingError = err instanceof BillingError ? err.message : 'Failed to start checkout';
+    } finally {
+      checkoutBusy = false;
+    }
+  }
+
+  let portalBusy = false;
+
+  async function manageSubscription() {
+    billingError = '';
+    portalBusy = true;
+    try {
+      const url = await openBillingPortalUrl();
+      window.open(url, '_blank');
+    } catch (err) {
+      billingError = err instanceof BillingError ? err.message : 'Failed to open the billing portal';
+    } finally {
+      portalBusy = false;
+    }
+  }
   let mintError = '';
 
   async function spendReceipt() {
@@ -765,13 +802,30 @@
       <section class="space-y-3">
         <h4 class="text-sm font-bold text-[#00ff00] uppercase tracking-wider">Patron tier</h4>
         <p class="text-[11px] text-[#00aa00]">
-          Svalinn doesn't have billing set up yet, so tier changes aren't self-service -- the site owner
-          grants them. Guild tier and above is required to create a server.
+          Guild tier and above is required to create a server. Subscribe below for a card that renews monthly on
+          its own, or use a one-time receipt from however else you paid (further down).
         </p>
         <div class="flex items-center gap-2 py-2 px-3 border border-[#00aa00]/50">
           {#if patronTier !== 'free'}<PatronBadge tier={patronTier} size="small" />{/if}
           <span class="text-xs uppercase tracking-wider text-[#00ff00]">{patronTier}</span>
         </div>
+
+        <div class="flex gap-2">
+          <select bind:value={checkoutTier} class="{input} flex-none w-32" disabled={checkoutBusy}>
+            {#each SELF_SERVE_TIERS as t}<option value={t}>{t}</option>{/each}
+          </select>
+          <button type="button" class="text-xs text-[#00ff00] underline disabled:opacity-50 whitespace-nowrap" disabled={checkoutBusy} on:click={beginCheckout}>
+            {checkoutBusy ? 'Starting...' : 'Subscribe with card'}
+          </button>
+          <button type="button" class="text-xs text-[#00aa00] underline disabled:opacity-50 whitespace-nowrap" disabled={portalBusy} on:click={manageSubscription}>
+            {portalBusy ? 'Opening...' : 'Manage subscription'}
+          </button>
+        </div>
+        <p class="text-[11px] text-[#00aa00]">
+          Enterprise pricing is custom -- see the whitepaper's pricing table, or redeem a manually-minted receipt
+          below instead of subscribing here.
+        </p>
+        {#if billingError}<div class="text-xs text-red-500">{'>'} {billingError}</div>{/if}
       </section>
 
       <section class="space-y-3">
