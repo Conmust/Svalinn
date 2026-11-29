@@ -50,7 +50,7 @@ migrations, and starts the server, all in one stack.
 3. **Bring up the stack:**
 
    ```bash
-   docker compose -f deploy/docker-compose.prod.yml up -d --build
+   docker compose --env-file .env -f deploy/docker-compose.prod.yml up -d --build
    ```
 
    This builds the server image from the repository's [`Dockerfile`](../Dockerfile),
@@ -59,10 +59,19 @@ migrations, and starts the server, all in one stack.
    data live in named Docker volumes (`postgres_data`, `redis_data`); uploaded
    files (avatars, server icons, message attachments) live in `uploads_data`.
 
+   **The `--env-file .env` is required**, not cosmetic: without
+   `--project-directory` set, Compose looks for `.env` next to the *first*
+   `-f` file (`deploy/`), not the repository root where this guide has you
+   put it -- omit the flag and every required variable
+   (`POSTGRES_PASSWORD`, `TURN_SECRET`, etc.) fails with "is missing a
+   value," even though `.env` genuinely exists and is filled in correctly.
+   Every `docker compose` command below (and anywhere else you invoke it)
+   needs the same flag for the same reason.
+
 4. **Check it's up:**
 
    ```bash
-   docker compose -f deploy/docker-compose.prod.yml logs -f server
+   docker compose --env-file .env -f deploy/docker-compose.prod.yml logs -f server
    curl http://localhost:3001/health   # from inside the host, before you've set up a reverse proxy
    ```
 
@@ -193,7 +202,7 @@ path.
 6. **(Optional) Set your own prices.** `STRIPE_PATRON_PRICE_CENTS` /
    `STRIPE_GUILD_PRICE_CENTS` / `STRIPE_CURRENCY` default to $5/mo and
    $20/mo (matching the whitepaper) if left unset.
-7. **Restart the server** (`docker compose -f deploy/docker-compose.prod.yml
+7. **Restart the server** (`docker compose --env-file .env -f deploy/docker-compose.prod.yml
    up -d --force-recreate server` — a plain `restart` doesn't reload
    `.env`, same as every other env var here) and send a test subscription
    through Stripe's test mode before going live.
@@ -214,13 +223,22 @@ it's billed by hand once you've negotiated the deal, with Stripe's own
 Invoicing:
 
 ```sh
-cargo run -p svalinn-server --bin svalinn-admin -- \
-  create-invoice alice@example.com 2400 14 365 "Enterprise plan, 12 months"
-#                ^email/username    ^$   ^   ^   ^description
-#                                   |    |   duration: days the grant lasts
-#                                   |    days until the invoice is due
-#                                   amount in dollars
+docker compose --env-file .env -f deploy/docker-compose.prod.yml exec server \
+  /app/svalinn-admin create-invoice alice@example.com 2400 14 365 "Enterprise plan, 12 months"
+#                                   ^email/username    ^$   ^   ^   ^description
+#                                                       |    |   duration: days the grant lasts
+#                                                       |    days until the invoice is due
+#                                                       amount in dollars
 ```
+
+(`svalinn-admin` is baked into the same image as the server — see the
+Dockerfile — so there's no separate build step; this runs it inside the
+already-running `server` container. Every other `svalinn-admin` command —
+`ban`, `create-user`, `set-site-owner`, etc. — works the same way, just
+swap the subcommand and arguments. If you're running the server with
+`cargo run` directly on the host instead of Docker Compose, during local
+development, use `cargo run -p svalinn-server --bin svalinn-admin --
+create-invoice ...` instead.)
 
 This creates (and has Stripe email) a hosted invoice for the customer to
 pay by card — nothing is granted yet. Once Stripe confirms payment, the
@@ -240,7 +258,7 @@ permanent) consequence.
 ### Database
 
 ```bash
-docker compose -f deploy/docker-compose.prod.yml exec -T postgres \
+docker compose --env-file .env -f deploy/docker-compose.prod.yml exec -T postgres \
   pg_dump -U svalinn svalinn | gzip > svalinn-$(date +%F).sql.gz
 ```
 
@@ -248,7 +266,7 @@ Restore into a fresh stack (run this *before* starting `server`, right after
 `postgres` is up and `migrate` has run against an empty database):
 
 ```bash
-gunzip -c svalinn-2026-01-15.sql.gz | docker compose -f deploy/docker-compose.prod.yml exec -T postgres \
+gunzip -c svalinn-2026-01-15.sql.gz | docker compose --env-file .env -f deploy/docker-compose.prod.yml exec -T postgres \
   psql -U svalinn svalinn
 ```
 
@@ -289,7 +307,7 @@ schedule — and all three stored somewhere other than the host itself.
 
 ```bash
 git pull
-docker compose -f deploy/docker-compose.prod.yml up -d --build
+docker compose --env-file .env -f deploy/docker-compose.prod.yml up -d --build
 ```
 
 This rebuilds the image from the new source, re-runs `migrate` against the

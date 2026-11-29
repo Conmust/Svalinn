@@ -10,7 +10,7 @@
 #
 # Usage (from the repository root):
 #   cp .env.example .env               # fill in every value -- see the guide
-#   docker compose -f deploy/docker-compose.prod.yml up -d --build
+#   docker compose --env-file .env -f deploy/docker-compose.prod.yml up -d --build
 
 services:
   postgres:
