@@ -31,7 +31,12 @@
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
-      "icons/icon.ico"
-    ]
+      "icons/icon.ico",
+      "icons/icon.icns"
+    ],
+    "category": "SocialNetworking",
+    "shortDescription": "A lightweight, privacy-focused communication platform",
+    "longDescription": "Svalinn is a Discord-style chat app with end-to-end encrypted DMs and channel messages, voice/video calls with screen sharing, and self-hosting support.",
+    "targets": ["deb", "rpm", "appimage"]
   }
 }
