@@ -7,13 +7,14 @@
 //!   cargo run -p svalinn-server --bin svalinn-admin -- create-user <username> <email> <password> [--site-owner]
 //!   cargo run -p svalinn-server --bin svalinn-admin -- set-site-owner <email-or-username>
 //!   cargo run -p svalinn-server --bin svalinn-admin -- remove-site-owner <email-or-username>
+//!   cargo run -p svalinn-server --bin svalinn-admin -- create-invoice <email-or-username> <amount-usd> <days-until-due> <duration-days> <description...>
 //!
 //! Banning takes effect immediately: the database notifies running servers,
 //! which close the user's connections, and every request checks the ban.
 //!
 //! **On the `println!("... {username} <{email}> ...")`-style confirmations
 //! throughout this file:** CodeQL flags each one as "cleartext logging of
-//! sensitive information" (nine alerts). This is a judgment call, not a
+//! sensitive information" (ten alerts, as of `create-invoice`). This is a judgment call, not a
 //! clear-cut false positive the way the path/token ones elsewhere in this
 //! codebase are -- usernames and emails genuinely are PII, and they do get
 //! printed. But the risk profile is different from a server logging a
@@ -37,6 +38,8 @@ use uuid::Uuid;
 mod disposable_email;
 #[path = "email_privacy.rs"]
 mod email_privacy;
+#[path = "stripe.rs"]
+mod stripe;
 
 const USAGE: &str = "\
 Usage: svalinn-admin <command>
@@ -49,7 +52,20 @@ Usage: svalinn-admin <command>
                                         Create an account (optionally a site owner)
   set-site-owner <email-or-username>    Make an account a site owner: top rank
                                         in every server it belongs to
-  remove-site-owner <email-or-username> Remove the site owner role";
+  remove-site-owner <email-or-username> Remove the site owner role
+  create-invoice <email-or-username> <amount-usd> <days-until-due> <duration-days> <description...>
+                                        Send an Enterprise custom-deal invoice by
+                                        email via Stripe. Nothing is granted until
+                                        it's paid; on payment, the account gets
+                                        \"enterprise\" for <duration-days> days,
+                                        stacked onto any time it already has.
+                                        Requires STRIPE_SECRET_KEY and
+                                        STRIPE_WEBHOOK_SECRET to be set -- the
+                                        latter is what lets the running server
+                                        apply the grant once Stripe confirms
+                                        payment.
+                                        Example: create-invoice alice@example.com \\
+                                          2400 14 365 \"Enterprise plan, 12 months\"";
 
 #[tokio::main]
 async fn main() {
@@ -87,6 +103,10 @@ async fn main() {
         }
         ("set-site-owner", Some(who)) => set_site_owner(&pool, who, true).await,
         ("remove-site-owner", Some(who)) => set_site_owner(&pool, who, false).await,
+        ("create-invoice", Some(who)) if args.len() >= 6 => {
+            let description = args[5..].join(" ");
+            create_invoice_cmd(&pool, who, &args[2], &args[3], &args[4], &description).await
+        }
         _ => Err(USAGE.to_string()),
     };
 
@@ -238,6 +258,90 @@ async fn create_user(pool: &PgPool, username: &str, email: &str, password: &str,
     println!(
         "Created {username} <{email}>{}. They can log in now.",
         if site_owner { " as a site owner" } else { "" }
+    );
+    Ok(())
+}
+
+/// Sends a one-off Enterprise custom-deal invoice by email via Stripe. Not
+/// a self-serve tier (see `routes::billing`'s doc comment), so this is the
+/// one place an Enterprise grant ever starts: an operator negotiates the
+/// deal, then runs this to bill it. Nothing is granted here and now --
+/// `routes::billing::webhook`'s `invoice.paid` handler does that once
+/// Stripe confirms the invoice was actually paid.
+async fn create_invoice_cmd(
+    pool: &PgPool,
+    who: &str,
+    amount_usd: &str,
+    days_until_due: &str,
+    duration_days: &str,
+    description: &str,
+) -> Result<(), String> {
+    let (user_id, username) = find_user(pool, who).await?;
+
+    let dollars: f64 = amount_usd
+        .parse()
+        .map_err(|_| format!("Invalid amount {amount_usd:?} -- expected a plain number like 2400 or 2400.00"))?;
+    if !(dollars > 0.0) {
+        return Err("Amount must be greater than zero".into());
+    }
+    let amount_cents = (dollars * 100.0).round() as i64;
+
+    let days_until_due: u32 = days_until_due
+        .parse()
+        .map_err(|_| format!("Invalid days-until-due {days_until_due:?} -- expected a whole number of days"))?;
+    let duration_days: u32 = duration_days
+        .parse()
+        .map_err(|_| format!("Invalid duration-days {duration_days:?} -- expected a whole number of days"))?;
+    if description.trim().is_empty() {
+        return Err("A description is required, e.g. \"Enterprise plan, 12 months\"".into());
+    }
+
+    if let Some(problem) = stripe::init() {
+        return Err(format!("Can't send an invoice: {problem}"));
+    }
+
+    let (email_encrypted, stripe_customer_id): (String, Option<String>) =
+        sqlx::query_as("SELECT email_encrypted, stripe_customer_id FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    let email = email_privacy::decrypt(&email_encrypted)
+        .map_err(|e| format!("Couldn't decrypt {username}'s stored email: {e}"))?;
+
+    let customer_id = match stripe_customer_id {
+        Some(id) => id,
+        None => {
+            let id = stripe::create_customer(&email, user_id).await.map_err(|e| e.to_string())?;
+            sqlx::query("UPDATE users SET stripe_customer_id = $1 WHERE id = $2")
+                .bind(&id)
+                .bind(user_id)
+                .execute(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            id
+        }
+    };
+
+    let currency = std::env::var("STRIPE_CURRENCY").unwrap_or_else(|_| "usd".into());
+    let invoice = stripe::create_invoice(
+        &customer_id,
+        user_id,
+        "enterprise",
+        description,
+        amount_cents,
+        &currency,
+        days_until_due,
+        duration_days,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    println!(
+        "Sent a {amount_usd} {currency} invoice to {username} <{email}>, due in {days_until_due} days.\n\
+On payment, their account is granted \"enterprise\" for {duration_days} days (stacked onto any time they already have).\n\
+Hosted invoice: {}",
+        invoice.hosted_invoice_url
     );
     Ok(())
 }

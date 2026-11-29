@@ -192,6 +192,80 @@ pub async fn create_portal_session(customer_id: &str, return_url: &str) -> Resul
         .ok_or_else(|| BillingError::Rejected("Stripe didn't return a Billing Portal URL".into()))
 }
 
+pub struct Invoice {
+    pub id: String,
+    pub hosted_invoice_url: String,
+}
+
+/// Creates and sends a one-off invoice for a custom (Enterprise) deal: a
+/// pending invoice item, then an invoice that collects it by emailing the
+/// customer a Stripe-hosted payment page (`collection_method: send_invoice`)
+/// -- no in-app payment flow needed, and no separate email-sending capability
+/// of our own required, since Stripe sends that email itself on finalize.
+///
+/// `tier` and `duration_days` ride along as invoice metadata so
+/// `routes::billing::webhook`'s `invoice.paid` handler knows what to grant
+/// once the invoice is actually paid -- nothing is granted before then, and
+/// an invoice that's never paid (or that expires past `days_until_due`)
+/// grants nothing at all.
+pub async fn create_invoice(
+    customer_id: &str,
+    user_id: uuid::Uuid,
+    tier: &str,
+    description: &str,
+    unit_amount_cents: i64,
+    currency: &str,
+    days_until_due: u32,
+    duration_days: u32,
+) -> Result<Invoice, BillingError> {
+    let amount_str = unit_amount_cents.to_string();
+    post_form(
+        "/invoiceitems",
+        &[
+            ("customer", customer_id),
+            ("amount", &amount_str),
+            ("currency", currency),
+            ("description", description),
+        ],
+    )
+    .await?;
+
+    let user_id_str = user_id.to_string();
+    let days_str = days_until_due.to_string();
+    let duration_str = duration_days.to_string();
+    let body = post_form(
+        "/invoices",
+        &[
+            ("customer", customer_id),
+            ("collection_method", "send_invoice"),
+            ("days_until_due", &days_str),
+            ("auto_advance", "true"),
+            ("metadata[user_id]", &user_id_str),
+            ("metadata[tier]", tier),
+            ("metadata[duration_days]", &duration_str),
+        ],
+    )
+    .await?;
+
+    let invoice_id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| BillingError::Rejected("Stripe didn't return an invoice id".into()))?
+        .to_string();
+
+    // Finalizing a `send_invoice`-collection invoice with `auto_advance`
+    // is what actually triggers Stripe to email it to the customer.
+    let finalized = post_form(&format!("/invoices/{invoice_id}/finalize"), &[]).await?;
+
+    let hosted_invoice_url = finalized
+        .get("hosted_invoice_url")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .ok_or_else(|| BillingError::Rejected("Stripe didn't return a hosted invoice URL".into()))?;
+
+    Ok(Invoice { id: invoice_id, hosted_invoice_url })
+}
+
 fn title_case(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
