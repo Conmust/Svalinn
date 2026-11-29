@@ -155,6 +155,56 @@ reach it.
 
 ---
 
+## Card subscriptions (Stripe)
+
+Optional. Without it, Patron/Guild/Enterprise still work exactly as
+before, through the existing manual blind-token-receipt flow (mint a
+receipt by hand after a cash/e-transfer/etc. payment — see the "Mint a
+blind-token receipt" section in account settings, site-owner only). Stripe
+adds a second, self-serve path for Patron and Guild specifically: a user
+pays by card, gets charged monthly, and their tier renews or lapses
+automatically — no one has to mint anything for them. Enterprise is never
+offered through Checkout (its pricing is "Custom"); it stays on the manual
+path.
+
+1. **Create a Stripe account** at <https://dashboard.stripe.com> if you
+   don't have one, and grab your secret key from
+   <https://dashboard.stripe.com/apikeys>.
+2. **Set `STRIPE_SECRET_KEY`** in `.env` to that key. At this point
+   Checkout works, but renewals and cancellations can't be applied yet —
+   the server has no way to hear about them.
+3. **Create a webhook endpoint** at
+   <https://dashboard.stripe.com/webhooks>, pointed at
+   `https://api.yourdomain.com/api/v1/billing/webhook`, subscribed to at
+   least:
+   - `customer.subscription.created`
+   - `customer.subscription.updated`
+   - `customer.subscription.deleted`
+4. **Set `STRIPE_WEBHOOK_SECRET`** in `.env` to that endpoint's signing
+   secret (`whsec_...`).
+5. **Set `PUBLIC_APP_URL`** to wherever the chat app itself is served
+   (e.g. `https://app.yourdomain.com`) — Stripe redirects the user back
+   there after Checkout and after the Billing Portal. This is distinct
+   from `PUBLIC_API_URL` above, which is the API, not the app.
+6. **(Optional) Set your own prices.** `STRIPE_PATRON_PRICE_CENTS` /
+   `STRIPE_GUILD_PRICE_CENTS` / `STRIPE_CURRENCY` default to $5/mo and
+   $20/mo (matching the whitepaper) if left unset.
+7. **Restart the server** (`docker compose -f deploy/docker-compose.prod.yml
+   up -d --force-recreate server` — a plain `restart` doesn't reload
+   `.env`, same as every other env var here) and send a test subscription
+   through Stripe's test mode before going live.
+
+How it actually enforces expiry: every grant — a Stripe renewal or a
+redeemed blind-token receipt alike — writes the same
+`patron_tier_expires_at` column, and a background sweep
+([`billing_sweep.rs`](../crates/svalinn-server/src/billing_sweep.rs))
+downgrades anything past that timestamp back to `free` every 15 minutes,
+regardless of whether a webhook ever arrives to do it explicitly. A missed
+or delayed webhook delivery can never leave someone on a paid tier
+forever.
+
+---
+
 ## Backups
 
 Three things need backing up; losing any one has a different (and
@@ -265,6 +315,12 @@ migration itself is the problem.
 - [ ] **`CORS_ALLOWED_ORIGINS`** lists only origins you actually serve a
       client from. The default allows only the Tauri app and the dev
       server — tighten or extend it deliberately, don't widen it broadly.
+- [ ] **If you enabled Stripe, `STRIPE_WEBHOOK_SECRET` is actually set** —
+      a Stripe secret key with no webhook secret lets Checkout start, but
+      every renewal and cancellation event gets rejected as an invalid
+      signature, forever. `billing_sweep.rs`'s 15-minute sweep still
+      enforces expiry either way, but a paying subscriber would never get
+      renewed.
 - [ ] **Back up `EMAIL_ENCRYPTION_KEY` before you have real users on the
       server**, not after (see [Backups](#backups)) — there's no recovery
       path once it's lost.

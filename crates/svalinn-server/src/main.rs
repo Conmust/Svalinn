@@ -1,6 +1,7 @@
 mod access;
 mod audit_log;
 mod badges;
+mod billing_sweep;
 mod blind_tokens;
 mod db;
 mod disposable_email;
@@ -16,6 +17,7 @@ mod rate_limit;
 mod retention;
 mod sessions;
 mod stats;
+mod stripe;
 mod tiers;
 mod totp;
 mod voice;
@@ -117,6 +119,19 @@ async fn main() {
         .await
         .expect("Failed to initialize blind-token keys");
 
+    // Optional: card subscriptions via Stripe. Never fatal -- a self-hoster
+    // who hasn't set STRIPE_SECRET_KEY/STRIPE_WEBHOOK_SECRET just doesn't
+    // get the `/api/v1/billing/*` routes working; the manual
+    // blind-token-receipt flow is unaffected either way.
+    if let Some(warning) = stripe::init() {
+        eprintln!("ℹ️  {warning}");
+    }
+
+    // Enforces patron_tier_expires_at (both Stripe renewals and redeemed
+    // blind-token receipts write it) independent of whether a Stripe
+    // webhook ever arrives to downgrade a lapsed account explicitly.
+    billing_sweep::spawn_sweeper(db.clone());
+
     // 5. Build the application router
     let app = Router::new()
         .route("/health", get(routes::health::health_check))
@@ -126,6 +141,9 @@ async fn main() {
         .route("/api/v1/blind-tokens/blind-sign", post(routes::blind_tokens::blind_sign))
         .route("/api/v1/blind-tokens/redeem", post(routes::blind_tokens::redeem))
         .route("/api/v1/admin/blind-token-receipts", post(routes::blind_tokens::mint_receipt))
+        .route("/api/v1/billing/checkout", post(routes::billing::create_checkout))
+        .route("/api/v1/billing/portal", post(routes::billing::create_portal))
+        .route("/api/v1/billing/webhook", post(routes::billing::webhook))
 
         // --- Auth Routes ---
         .route("/api/v1/auth/register", post(routes::auth::register))
