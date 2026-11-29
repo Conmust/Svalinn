@@ -37,6 +37,7 @@ migrations, and starts the server, all in one stack.
    | `EMAIL_ENCRYPTION_KEY` | Encrypts stored emails. `openssl rand -base64 32`. **Back this up** — losing it makes every stored email permanently unrecoverable. |
    | `EMAIL_BLIND_INDEX_PEPPER` | Lets the server look up emails without storing them in a searchable plaintext form. `openssl rand -hex 32`. Treat as permanent once set — changing it later locks every existing account out by email lookup. |
    | `RESEND_API_KEY` / `EMAIL_FROM` | Sends real verification/password-reset emails (see [email_delivery.rs](../crates/svalinn-server/src/email_delivery.rs)). Without these, those flows fail and get logged, not sent — users can't verify their email or reset a forgotten password. |
+   | `PUBLIC_API_URL` | The public base URL of **this API**, e.g. `https://api.yourdomain.com` (no trailing slash) — used to build the link inside verification/password-reset emails. **Easy to miss**: unset, it silently defaults to `http://localhost:3001`, so every verification/reset email goes out with a link that only works on the server's own machine — recipients get "can't reach this site," not an obvious error pointing at this variable. |
    | `POSTGRES_PASSWORD` | Only read by the compose file below, to set Postgres's own password. `openssl rand -hex 20` |
    | `TURN_SECRET` | Shared secret for minting TURN credentials. `openssl rand -hex 32`. Only needed if you want the coturn fallback for calls between peers that can't connect directly. |
    | `CORS_ALLOWED_ORIGINS` | If you build the desktop app to point at your server, or host a web build later, list its origin(s) here. |
@@ -265,6 +266,10 @@ migration itself is the problem.
 - [ ] **`CORS_ALLOWED_ORIGINS`** lists only origins you actually serve a
       client from. The default allows only the Tauri app and the dev
       server — tighten or extend it deliberately, don't widen it broadly.
+- [ ] **`PUBLIC_API_URL` is set to your real, public API URL** — unset, it
+      silently defaults to `http://localhost:3001`, so verification and
+      password-reset emails go out with links nobody but the server itself
+      can open.
 - [ ] **Back up `EMAIL_ENCRYPTION_KEY` before you have real users on the
       server**, not after (see [Backups](#backups)) — there's no recovery
       path once it's lost.
