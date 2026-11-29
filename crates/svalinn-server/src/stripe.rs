@@ -218,18 +218,15 @@ pub async fn create_invoice(
     days_until_due: u32,
     duration_days: u32,
 ) -> Result<Invoice, BillingError> {
-    let amount_str = unit_amount_cents.to_string();
-    post_form(
-        "/invoiceitems",
-        &[
-            ("customer", customer_id),
-            ("amount", &amount_str),
-            ("currency", currency),
-            ("description", description),
-        ],
-    )
-    .await?;
-
+    // Create the invoice first, as a draft (auto_advance defaults to
+    // false), then attach the item to *this specific invoice id* below.
+    // Attaching directly, rather than creating a free-floating "pending"
+    // invoice item and asking the invoice to sweep up whatever's pending
+    // for the customer (`pending_invoice_items_behavior: include`), means
+    // this can never accidentally bill a stray item left over from an
+    // earlier call (a previous run that errored out before finalizing, a
+    // retried command, etc.) -- each invoice only ever contains the one
+    // item created for it.
     let user_id_str = user_id.to_string();
     let days_str = days_until_due.to_string();
     let duration_str = duration_days.to_string();
@@ -239,12 +236,6 @@ pub async fn create_invoice(
             ("customer", customer_id),
             ("collection_method", "send_invoice"),
             ("days_until_due", &days_str),
-            ("auto_advance", "true"),
-            // Stripe defaults this to "exclude" -- without it, the
-            // invoice item created just above is never attached, and the
-            // invoice finalizes at $0 (auto-marked paid immediately, no
-            // customer action, nothing actually collected).
-            ("pending_invoice_items_behavior", "include"),
             ("metadata[user_id]", &user_id_str),
             ("metadata[tier]", tier),
             ("metadata[duration_days]", &duration_str),
@@ -258,8 +249,21 @@ pub async fn create_invoice(
         .ok_or_else(|| BillingError::Rejected("Stripe didn't return an invoice id".into()))?
         .to_string();
 
-    // Finalizing a `send_invoice`-collection invoice with `auto_advance`
-    // is what actually triggers Stripe to email it to the customer.
+    let amount_str = unit_amount_cents.to_string();
+    post_form(
+        "/invoiceitems",
+        &[
+            ("customer", customer_id),
+            ("invoice", &invoice_id),
+            ("amount", &amount_str),
+            ("currency", currency),
+            ("description", description),
+        ],
+    )
+    .await?;
+
+    // Finalizing a `send_invoice`-collection invoice is what actually
+    // triggers Stripe to email it to the customer.
     let finalized = post_form(&format!("/invoices/{invoice_id}/finalize"), &[]).await?;
 
     let hosted_invoice_url = finalized
