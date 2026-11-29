@@ -180,6 +180,9 @@ path.
    - `customer.subscription.created`
    - `customer.subscription.updated`
    - `customer.subscription.deleted`
+   - `invoice.paid` (only needed if you'll also use `svalinn-admin
+     create-invoice` for Enterprise custom deals — see below; harmless to
+     subscribe to either way)
 4. **Set `STRIPE_WEBHOOK_SECRET`** in `.env` to that endpoint's signing
    secret (`whsec_...`).
 5. **Set `PUBLIC_APP_URL`** to wherever the chat app itself is served
@@ -202,6 +205,29 @@ downgrades anything past that timestamp back to `free` every 15 minutes,
 regardless of whether a webhook ever arrives to do it explicitly. A missed
 or delayed webhook delivery can never leave someone on a paid tier
 forever.
+
+### Enterprise custom deals
+
+Enterprise has no self-serve price, so there's no Checkout button for it —
+it's billed by hand once you've negotiated the deal, with Stripe's own
+Invoicing:
+
+```sh
+cargo run -p svalinn-server --bin svalinn-admin -- \
+  create-invoice alice@example.com 2400 14 365 "Enterprise plan, 12 months"
+#                ^email/username    ^$   ^   ^   ^description
+#                                   |    |   duration: days the grant lasts
+#                                   |    days until the invoice is due
+#                                   amount in dollars
+```
+
+This creates (and has Stripe email) a hosted invoice for the customer to
+pay by card — nothing is granted yet. Once Stripe confirms payment, the
+`invoice.paid` webhook (same endpoint as above) grants the account
+"enterprise" for the given number of days, stacked the same way a
+blind-token-receipt redemption is: onto whatever time they already have,
+never resetting it, and never downgrading an account that already has
+something ranked higher.
 
 ---
 

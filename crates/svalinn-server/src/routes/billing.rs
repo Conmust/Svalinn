@@ -187,11 +187,23 @@ pub async fn webhook(
             let Some(object) = object else { return Ok("ignored") };
             apply_subscription_cancellation(&db, object).await?;
         }
+        "invoice.paid" => {
+            // Fires for every paid invoice, including a subscription's own
+            // recurring one -- but a subscription's renewal invoice carries
+            // no `duration_days`/`user_id`/`tier` metadata (that lives on
+            // the *subscription* object, applied via
+            // `customer.subscription.updated` instead), so
+            // `apply_invoice_payment` no-ops for those and only grants
+            // anything for an invoice `svalinn-admin create-invoice` made.
+            let Some(object) = object else { return Ok("ignored") };
+            apply_invoice_payment(&db, object).await?;
+        }
         _ => {
-            // Everything else (invoice.*, payment_intent.*, customer.updated,
-            // ...) is either informational or already implied by a
-            // subscription event we do handle -- Stripe retries on a non-2xx,
-            // so acknowledging unhandled types is correct, not a missed bug.
+            // Everything else (invoice.payment_failed, payment_intent.*,
+            // customer.updated, ...) is either informational or already
+            // implied by an event we do handle -- Stripe retries on a
+            // non-2xx, so acknowledging unhandled types is correct, not a
+            // missed bug.
         }
     }
 
@@ -289,4 +301,191 @@ async fn apply_subscription_cancellation(db: &Database, object: &serde_json::Val
     }
 
     Ok(())
+}
+
+fn tier_rank(tier: &str) -> Option<i32> {
+    match tier {
+        "free" => Some(0),
+        "patron" => Some(1),
+        "guild" => Some(2),
+        "enterprise" => Some(3),
+        _ => None,
+    }
+}
+
+/// Grants (or extends) a tier from a paid one-off invoice created by
+/// `svalinn-admin create-invoice` -- the Enterprise-custom-deal path, which
+/// has no self-serve Checkout (see this module's doc comment). Treated as a
+/// top-up layered on whatever the account already has, the same way a
+/// blind-token-receipt redemption is (`routes::blind_tokens::redeem`):
+/// stacks the expiry forward from whichever is later, now or the current
+/// expiry, rather than resetting it, and only ever upgrades -- it never
+/// downgrades an account that already has something ranked higher. This is
+/// deliberately different from `apply_subscription_update`, which *is*
+/// authoritative for its own tier because a live Stripe subscription is the
+/// single source of truth for what it's currently paying for; a one-off
+/// invoice is just a grant, like the blind-token path.
+async fn apply_invoice_payment(db: &Database, object: &serde_json::Value) -> Result<(), AppError> {
+    let tier = object.get("metadata").and_then(|m| m.get("tier")).and_then(|v| v.as_str());
+    let user_id = object
+        .get("metadata")
+        .and_then(|m| m.get("user_id"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| uuid::Uuid::parse_str(s).ok());
+    let duration_days: Option<i32> = object
+        .get("metadata")
+        .and_then(|m| m.get("duration_days"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse().ok());
+
+    let (Some(tier), Some(user_id), Some(duration_days)) = (tier, user_id, duration_days) else {
+        // Missing our metadata means this wasn't one of our own
+        // create-invoice invoices (most commonly: a subscription's own
+        // recurring invoice) -- nothing safe to apply it to.
+        return Ok(());
+    };
+    let Some(rank) = tier_rank(tier) else { return Ok(()) };
+
+    sqlx::query(
+        r#"
+        WITH current AS (
+            SELECT patron_tier_expires_at,
+                   CASE patron_tier WHEN 'free' THEN 0 WHEN 'patron' THEN 1 WHEN 'guild' THEN 2 WHEN 'enterprise' THEN 3 ELSE 0 END AS rank
+            FROM users WHERE id = $2
+        )
+        UPDATE users
+        SET patron_tier = $1,
+            patron_tier_expires_at = GREATEST(COALESCE(current.patron_tier_expires_at, now()), now()) + make_interval(days => $4)
+        FROM current
+        WHERE users.id = $2 AND $3 >= current.rank
+        "#,
+    )
+    .bind(tier)
+    .bind(user_id)
+    .bind(rank)
+    .bind(duration_days)
+    .execute(&db.pool)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+    use serde_json::json;
+
+    async fn test_db() -> Database {
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for tests");
+        Database::new(&url).await.expect("failed to connect to test database")
+    }
+
+    async fn create_user(db: &Database, patron_tier: &str, expires_at: Option<chrono::DateTime<chrono::Utc>>) -> uuid::Uuid {
+        let id = uuid::Uuid::new_v4();
+        sqlx::query(
+            r#"
+            INSERT INTO users (id, username, email, password_hash, patron_tier, patron_tier_expires_at)
+            VALUES ($1, $2, $3, 'test-hash', $4, $5)
+            "#,
+        )
+        .bind(id)
+        .bind(format!("invoice-test-{id}"))
+        .bind(format!("invoice-test-{id}@example.invalid"))
+        .bind(patron_tier)
+        .bind(expires_at)
+        .execute(&db.pool)
+        .await
+        .expect("failed to insert test user");
+        id
+    }
+
+    async fn tier_and_expiry(db: &Database, id: uuid::Uuid) -> (String, Option<chrono::DateTime<chrono::Utc>>) {
+        sqlx::query_as("SELECT patron_tier, patron_tier_expires_at FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("failed to read back test user")
+    }
+
+    fn paid_invoice_object(user_id: uuid::Uuid, tier: &str, duration_days: u32) -> serde_json::Value {
+        json!({
+            "id": "in_test",
+            "metadata": {
+                "user_id": user_id.to_string(),
+                "tier": tier,
+                "duration_days": duration_days.to_string(),
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn invoice_payment_grants_the_tier_for_the_requested_duration() {
+        let db = test_db().await;
+        let user_id = create_user(&db, "free", None).await;
+
+        apply_invoice_payment(&db, &paid_invoice_object(user_id, "enterprise", 365))
+            .await
+            .expect("apply_invoice_payment failed");
+
+        let (tier, expires_at) = tier_and_expiry(&db, user_id).await;
+        assert_eq!(tier, "enterprise");
+        let expires_at = expires_at.expect("expected an expiry to be set");
+        let expected = chrono::Utc::now() + chrono::Duration::days(365);
+        assert!((expires_at - expected).num_minutes().abs() < 5, "expiry {expires_at} wasn't ~365 days out");
+    }
+
+    #[tokio::test]
+    async fn a_second_invoice_payment_stacks_rather_than_resets_the_expiry() {
+        let db = test_db().await;
+        let far_future = chrono::Utc::now() + chrono::Duration::days(300);
+        let user_id = create_user(&db, "enterprise", Some(far_future)).await;
+
+        apply_invoice_payment(&db, &paid_invoice_object(user_id, "enterprise", 365))
+            .await
+            .expect("apply_invoice_payment failed");
+
+        let (_, expires_at) = tier_and_expiry(&db, user_id).await;
+        let expires_at = expires_at.expect("expected an expiry to be set");
+        let expected = far_future + chrono::Duration::days(365);
+        assert!(
+            (expires_at - expected).num_minutes().abs() < 5,
+            "expiry {expires_at} should have stacked onto the existing {far_future}, not reset from now"
+        );
+    }
+
+    #[tokio::test]
+    async fn invoice_payment_without_our_metadata_is_ignored() {
+        let db = test_db().await;
+        let user_id = create_user(&db, "free", None).await;
+
+        // A subscription's own recurring invoice.paid carries none of our
+        // metadata -- this must be a safe no-op, not a panic or a bogus grant.
+        apply_invoice_payment(&db, &json!({"id": "in_test", "metadata": {}}))
+            .await
+            .expect("apply_invoice_payment failed");
+
+        let (tier, expires_at) = tier_and_expiry(&db, user_id).await;
+        assert_eq!(tier, "free");
+        assert!(expires_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn invoice_payment_never_downgrades_a_higher_existing_tier() {
+        let db = test_db().await;
+        let existing_expiry = chrono::Utc::now() + chrono::Duration::days(10);
+        let user_id = create_user(&db, "guild", Some(existing_expiry)).await;
+
+        // A stray/duplicate "patron" invoice must not clobber an existing
+        // higher-ranked "guild" grant.
+        apply_invoice_payment(&db, &paid_invoice_object(user_id, "patron", 30))
+            .await
+            .expect("apply_invoice_payment failed");
+
+        let (tier, expires_at) = tier_and_expiry(&db, user_id).await;
+        assert_eq!(tier, "guild");
+        let expires_at = expires_at.expect("expiry should be unchanged, not cleared");
+        assert!((expires_at - existing_expiry).num_minutes().abs() < 1);
+    }
 }
