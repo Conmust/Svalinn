@@ -633,12 +633,12 @@ Color is used sparingly. Frost blue is reserved for active states, unread indica
 - Better moderation tooling (audit logs)
 - CI: unit tests, type-check/build, full e2e suite, CodeQL
 - Self-hosting documentation (Docker Compose stack, reverse proxy, backups, upgrades, hardening — see [docs/self-hosting.md](docs/self-hosting.md))
+- Published, methodologically documented performance benchmarks (see [docs/performance-benchmarks.md](docs/performance-benchmarks.md))
 
 ### Next — Community Foundations
 
 - Screen sharing
 - Desktop packaging and published release builds for Windows/macOS/Linux
-- Published, methodologically documented performance benchmarks
 
 ### Later — Sustainability
 

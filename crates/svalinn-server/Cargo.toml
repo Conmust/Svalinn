@@ -15,6 +15,10 @@ path = "src/db/migrations.rs"
 name = "svalinn-admin"
 path = "src/admin.rs"
 
+[[bin]]
+name = "svalinn-bench"
+path = "src/bench.rs"
+
 [dependencies]
 tokio.workspace = true
 serde.workspace = true
@@ -45,3 +49,10 @@ base64 = "0.22"
 aes-gcm = "0.10"
 blind-rsa-signatures = "0.19.0"
 base32 = "0.5"
+
+# svalinn-bench only (a black-box load-testing client, see src/bench.rs):
+# a real WebSocket *client* to measure live broadcast fan-out latency.
+# Distinct from axum's own `ws` feature, which is a server-side
+# implementation and already pulls this crate in transitively, but offers
+# no client API of its own.
+tokio-tungstenite = "0.24"
