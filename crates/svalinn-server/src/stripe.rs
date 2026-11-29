@@ -240,6 +240,11 @@ pub async fn create_invoice(
             ("collection_method", "send_invoice"),
             ("days_until_due", &days_str),
             ("auto_advance", "true"),
+            // Stripe defaults this to "exclude" -- without it, the
+            // invoice item created just above is never attached, and the
+            // invoice finalizes at $0 (auto-marked paid immediately, no
+            // customer action, nothing actually collected).
+            ("pending_invoice_items_behavior", "include"),
             ("metadata[user_id]", &user_id_str),
             ("metadata[tier]", tier),
             ("metadata[duration_days]", &duration_str),
@@ -262,6 +267,21 @@ pub async fn create_invoice(
         .and_then(|v| v.as_str())
         .map(String::from)
         .ok_or_else(|| BillingError::Rejected("Stripe didn't return a hosted invoice URL".into()))?;
+
+    // Belt-and-suspenders against the exact bug `pending_invoice_items_behavior`
+    // just above fixes (or any future one like it): if the item somehow
+    // still didn't attach, Stripe auto-marks a $0 invoice paid immediately,
+    // with nothing ever actually collected. Catch that here rather than
+    // silently reporting success on an invoice that grants a paid tier for
+    // free.
+    let amount_due = finalized.get("amount_due").and_then(|v| v.as_i64()).unwrap_or(0);
+    if amount_due != unit_amount_cents {
+        return Err(BillingError::Rejected(format!(
+            "Invoice {invoice_id} finalized with amount_due={amount_due}, expected {unit_amount_cents} -- \
+             the invoice item likely didn't attach. Not reporting this as sent; check the invoice in the \
+             Stripe Dashboard before retrying."
+        )));
+    }
 
     Ok(Invoice { id: invoice_id, hosted_invoice_url })
 }
