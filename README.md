@@ -143,15 +143,16 @@ Not basic dignity.
 | Anonymous patron-tier payments (RFC 9474 blind RSA tokens) | ✅ Working |
 | Svalinn Gauge (RAM/CPU indicator) | ✅ Working |
 | Local SQLite message cache for offline/fast-start (channels and DMs) | ✅ Working |
+| Web app (app.svalinnmsg.app) | ✅ Working |
 | Tauri mobile scaffolding + responsive layout | 🟡 Scaffolded, not a shipping mobile app |
-| Windows/macOS/Linux desktop builds | 🟡 Buildable; no published release artifacts yet |
+| Linux desktop build (`.deb`/`.rpm`/`.AppImage`, tag-triggered release workflow) | ✅ Published |
+| Windows/macOS desktop builds | 🟡 Buildable; no published release artifacts yet (need code-signing/notarization credentials) |
 
 ## Not Yet Implemented
 
 These are deliberately out of scope for now, to keep the core tight:
 
 - Mobile apps (desktop-responsive layout exists; native mobile packaging does not)
-- Web app
 - Screen sharing
 - Group video calls beyond 1:1 (voice channels support many people; video calling is currently 1:1)
 - Bot ecosystem / webhooks
@@ -650,7 +651,7 @@ Color is used sparingly. Frost blue is reserved for active states, unread indica
 ### Later — Expansion
 
 - Native mobile clients (beyond the current responsive-layout scaffolding)
-- Web client
+- Web client — Done (2026-11-29) (app.svalinnmsg.app)
 - Federation/bridging research
 - Group video / larger voice rooms with verified media-layer E2EE
 - Advanced accessibility support
