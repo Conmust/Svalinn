@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 //! A durable record of moderation actions within a server (kicks, bans,
 //! unbans, role changes, a moderator deleting someone else's message), so
 //! "who did what, and when" doesn't rely on anyone having been watching at

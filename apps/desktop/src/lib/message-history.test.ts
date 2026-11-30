@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 // Tests for the local, encrypted-at-rest message history cache (case 16:
 // "can't re-read old messages after reload" -- see that module's header
 // comment for the full design and the trade it makes). Runs against a real

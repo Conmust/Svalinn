@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 //! Blocks signups from known disposable/temp-mail providers (Mailinator,
 //! Guerrilla Mail, 10 Minute Mail, and the like). This doesn't verify an
 //! email is "real" on its own -- that's what the verification-link flow in

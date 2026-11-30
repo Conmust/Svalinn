@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 // Native OS notifications for a new message, shown when the user isn't
 // actively looking at the app -- e.g. another window has focus, or the app
 // is minimized/backgrounded.

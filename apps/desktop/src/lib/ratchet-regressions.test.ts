@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 // Regression tests for specific bugs found by four external review
 // reports run against the ratchet (commit 0f6a738): two "Svalinn Client
 // Durability" reports (35-scenario and 100-scenario) and two "Svalinn /

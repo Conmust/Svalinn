@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 //! In-memory rate limiting for login, registration and invite codes.
 //!
 //! Each key (for example "login-ip:203.0.113.5") keeps the times of its recent

@@ -1,3 +1,11 @@
+<!--
+  Copyright © 2026 Trevor Mustatia. All rights reserved.
+  Proprietary and confidential. Unauthorized copying, modification,
+  distribution, or use of this file, via any medium, is strictly
+  prohibited without prior written permission. See the repository's
+  LICENSE file for the full terms.
+-->
+
 <script lang="ts">
   // Shown exactly once per device, only when BOTH are true: this device
   // has no local E2EE keypair yet, AND the account has a recovery backup

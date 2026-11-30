@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 //! Thin, hand-rolled client for the slice of the Stripe API this server
 //! needs: creating a Customer, starting a subscription Checkout session,
 //! opening a self-service Billing Portal session, and verifying a webhook

@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 // Small shared helper so no part of the E2EE subsystem (sodium's WASM
 // init, device registration, key-backup lookups, ...) can hang the UI
 // indefinitely. Nothing here is crypto-specific -- it just bounds how long

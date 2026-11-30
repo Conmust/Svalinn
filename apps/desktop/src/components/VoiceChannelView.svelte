@@ -1,3 +1,11 @@
+<!--
+  Copyright © 2026 Trevor Mustatia. All rights reserved.
+  Proprietary and confidential. Unauthorized copying, modification,
+  distribution, or use of this file, via any medium, is strictly
+  prohibited without prior written permission. See the repository's
+  LICENSE file for the full terms.
+-->
+
 <script lang="ts">
   // Shown in the main pane when the selected channel is a voice channel.
   // Unlike ChatArea, there's no message history here -- just who's in the

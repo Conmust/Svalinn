@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 // Minimal Node-side mirror of `apps/desktop/src/lib/crypto.ts`'s X25519
 // `crypto_box` fan-out encryption, for API-level e2e tests that need to
 // send or decrypt a REAL encrypted channel/DM message rather than driving

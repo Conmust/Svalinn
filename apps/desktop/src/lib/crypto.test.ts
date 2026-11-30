@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 // Regression tests for confidentiality-review followup cases 12-13:
 // "device-identity-split during overlapping registration" -- see
 // `ensureDeviceKeypair`'s doc comment and the "Cross-tab/window setup

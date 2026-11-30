@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 // Server roles, member role assignment, and per-channel permission
 // overwrites. Thin wrapper around crates/svalinn-server/src/routes/roles.rs
 // -- see permissions.rs there for the bitflag names and how they resolve.

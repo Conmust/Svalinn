@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 // Anonymous patron-tier redemption via RFC 9474 blind RSA signatures.
 //
 // See migrations/0042_blind_tokens.sql and crate::blind_tokens (server)

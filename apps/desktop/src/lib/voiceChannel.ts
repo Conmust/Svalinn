@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 // Multi-person voice channels: everyone currently in a channel forms a full
 // mesh of WebRTC connections with everyone else in it (unlike `calls.ts`'s
 // 1:1 calls, which are exactly one peer connection). Signaling rides the

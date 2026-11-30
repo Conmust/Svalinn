@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 //! Server-defined roles, member role assignment, and per-channel
 //! permission overwrites. See `permissions.rs` for the bitflags and the
 //! resolution algorithm this all feeds.

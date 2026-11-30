@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 // Optional, opt-in passphrase-based recovery backup for a device's E2EE
 // private key (see `lib/crypto.ts` for the keypair itself, and
 // `migrations/0031_key_recovery_backup.sql` for the server-side table).
