@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 // Tests for the blind-RSA patron-tier flow in `blind-tokens.ts`, against a
 // fake server built on a REAL RSABSSA keypair and REAL blind-signing (via
 // the same @cloudflare/blindrsa-ts library the client uses) -- no network,

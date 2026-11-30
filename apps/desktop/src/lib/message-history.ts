@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 // A local, encrypted-at-rest cache of already-decrypted message plaintexts,
 // so a message a user has genuinely already read stays readable later --
 // after a reload, after scrolling back up, after this device's Double

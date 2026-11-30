@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 // Settings for the test environment. Tests run their own server and app on
 // separate ports and a separate database, so they don't touch your dev setup.
 import path from 'node:path';

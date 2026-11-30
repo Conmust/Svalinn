@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 //! TOTP (RFC 6238, on top of RFC 4226's HOTP) -- the standard "6-digit code
 //! that changes every 30 seconds" used by authenticator apps (Google
 //! Authenticator, Authy, 1Password, etc.). No crate pulled in for this: the

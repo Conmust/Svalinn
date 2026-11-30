@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 // Per-device key management: registering this device, listing/renaming/
 // removing a user's own devices, and discovering a conversation's
 // participant devices before composing a fan-out send. Pairs with

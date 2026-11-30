@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 //! Joining/leaving a server's voice channels, and the roster of who's in
 //! each one. The signaling for the actual WebRTC mesh those participants
 //! form still rides the WebSocket, same as the 1:1 calls in `routes/ws.rs`

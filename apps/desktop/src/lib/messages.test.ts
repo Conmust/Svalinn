@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 // Tests for the request-shape logic in messages.ts added alongside the
 // server's unpin-confirmation and slowmode features: the query param
 // unpinMessage sends, the response shapes it passes through unchanged,

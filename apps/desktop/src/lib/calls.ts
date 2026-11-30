@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 // 1:1 voice/video calls over plain peer-to-peer WebRTC. Signaling (who's
 // calling whom, the offer/answer/ICE exchange) rides the existing
 // authenticated WebSocket (see `wsClient` in `websocket.ts` and the relay in

@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 // Tests for `describeAuditAction`, the pure label-builder used by the
 // Audit Log tab in ServerSettings.svelte -- see that component for where
 // it's rendered, and crates/svalinn-server/src/audit_log.rs for the

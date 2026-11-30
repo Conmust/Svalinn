@@ -1,3 +1,9 @@
+// Copyright © 2026 Trevor Mustatia. All rights reserved.
+// Proprietary and confidential. Unauthorized copying, modification,
+// distribution, or use of this file, via any medium, is strictly
+// prohibited without prior written permission. See the repository's
+// LICENSE file for the full terms.
+
 // A local, encrypted-at-rest cache of each channel's and each DM
 // conversation's most recent already-decrypted messages, so switching into
 // a channel or a conversation -- or opening the app with no network at all
