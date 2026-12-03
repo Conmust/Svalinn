@@ -81,7 +81,9 @@ pub async fn disconnected(db: &Database, user_id: Uuid) {
     }
 }
 
-/// Tells members of every server the user is in about their new status.
+/// Tells members of every server the user is in, and every friend of
+/// theirs (who may well share no server with them -- that's the point of
+/// being friends rather than just co-members), about their new status.
 pub async fn broadcast_status(db: &Database, user_id: Uuid, status: &str) {
     let server_ids: Vec<Uuid> = sqlx::query_scalar("SELECT server_id FROM server_members WHERE user_id = $1")
         .bind(user_id)
@@ -94,6 +96,20 @@ pub async fn broadcast_status(db: &Database, user_id: Uuid, status: &str) {
             "presence_updated",
             serde_json::json!({ "user_id": user_id, "status": status }),
             server_id,
+        ));
+    }
+
+    let friend_ids: Vec<Uuid> = sqlx::query_scalar("SELECT friend_id FROM friendships WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap_or_default();
+
+    if !friend_ids.is_empty() {
+        let _ = db.message_tx.send(BroadcastMessage::to_users(
+            "presence_updated",
+            serde_json::json!({ "user_id": user_id, "status": status }),
+            friend_ids,
         ));
     }
 }

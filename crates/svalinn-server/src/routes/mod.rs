@@ -22,6 +22,7 @@ pub mod ws;
 pub mod uploads;
 pub mod emojis;
 pub mod channels;
+pub mod friends;
 pub mod invites;
 pub mod ratchet;
 pub mod roles;

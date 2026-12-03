@@ -368,6 +368,28 @@ async fn main() {
             get(routes::conversations::get_participant_devices),
         )
 
+        // --- Friends Routes ---
+        .route(
+            "/api/v1/friends",
+            get(routes::friends::list_friends),
+        )
+        .route(
+            "/api/v1/friends/:user_id",
+            delete(routes::friends::remove_friend),
+        )
+        .route(
+            "/api/v1/friends/requests",
+            get(routes::friends::list_friend_requests).post(routes::friends::send_friend_request),
+        )
+        .route(
+            "/api/v1/friends/requests/:request_id/accept",
+            post(routes::friends::accept_friend_request),
+        )
+        .route(
+            "/api/v1/friends/requests/:request_id",
+            delete(routes::friends::delete_friend_request),
+        )
+
         // --- Emoji Routes ---
         .route(
             "/api/v1/servers/:server_id/emojis",

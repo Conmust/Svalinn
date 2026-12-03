@@ -18,6 +18,7 @@
   import Avatar from './Avatar.svelte';
 
   export let activeConversation: string | null = null;
+  export let friendsActive: boolean = false;
 
   const dispatch = createEventDispatcher();
 
@@ -106,6 +107,20 @@
 </script>
 
 <aside class="flex-1 min-w-0 md:w-60 md:flex-none bg-[#0a0e0a] border-r-2 border-[#00ff00] flex flex-col h-full">
+  <!-- Friends (pinned above the conversation list, like Discord's Friends tab) -->
+  <div class="p-2 border-b-2 border-[#00ff00]">
+    <button
+      type="button"
+      class="w-full text-left px-3 py-2 rounded flex items-center gap-2 transition-all {friendsActive ? 'bg-[rgba(0,255,0,0.15)]' : 'hover:bg-[rgba(0,255,0,0.1)]'}"
+      on:click={() => dispatch('showFriends')}
+    >
+      <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-[#00ff00] flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 20h5v-2a4 4 0 00-3-3.87M9 20H4v-2a4 4 0 013-3.87m6-1.13a4 4 0 10-4-4 4 4 0 004 4zm6 0a4 4 0 10-4-4" />
+      </svg>
+      <span class="text-sm font-semibold text-[#00ff00] terminal-glow">Friends</span>
+    </button>
+  </div>
+
   <!-- Header -->
   <div class="p-4 border-b-2 border-[#00ff00] flex items-center justify-between gap-2">
     <h3 class="text-xs font-semibold text-[#00aa00] uppercase tracking-widest terminal-glow">
