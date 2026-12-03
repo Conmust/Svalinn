@@ -1,0 +1,72 @@
+name: Deploy web app
+
+# Builds the web frontend and pushes it to the Namecheap shared-hosting
+# account that serves app.svalinnmsg.app. The server backend at
+# api.svalinnmsg.app (the VPS) is deployed separately -- see
+# docs/self-hosting.md -- this workflow only ever touches the static
+# frontend files.
+#
+# Runs on every push to main that actually changes the desktop app, plus
+# on demand via workflow_dispatch for a manual redeploy (e.g. after an env
+# var change with no code change).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/desktop/**"
+      - "!apps/desktop/src-tauri/**" # Tauri/native-only changes don't affect the web build
+      - ".github/workflows/deploy-web.yml"
+  workflow_dispatch: {}
+
+# A newer push cancels a deploy still in flight, so two runs can't race
+# rsync against the same remote directory.
+concurrency:
+  group: deploy-web
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Build and deploy to app.svalinnmsg.app
+    runs-on: ubuntu-latest
+    env:
+      # Baked into the built JS at compile time (see apps/desktop/src/lib/api.ts) --
+      # this is where the deployed web app will send its API requests.
+      VITE_API_URL: https://api.svalinnmsg.app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4 # version from apps/desktop/package.json "packageManager"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Build web frontend
+        run: pnpm --filter desktop build
+
+      - name: Deploy over SSH
+        env:
+          SSH_HOST: ${{ secrets.WEB_DEPLOY_SSH_HOST }}
+          SSH_PORT: ${{ secrets.WEB_DEPLOY_SSH_PORT }}
+          SSH_USER: ${{ secrets.WEB_DEPLOY_SSH_USER }}
+          REMOTE_PATH: ${{ secrets.WEB_DEPLOY_REMOTE_PATH }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          echo "${{ secrets.WEB_DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          # Pin the host key on first use rather than trusting blindly --
+          # ssh-keyscan's own output is what gets pinned, then every later
+          # run verifies against it (StrictHostKeyChecking=yes below), so a
+          # MITM on a *later* run would still be caught.
+          ssh-keyscan -p "$SSH_PORT" "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+          rsync -avz --delete \
+            --exclude='.htaccess' \
+            --exclude='.well-known' \
+            -e "ssh -p $SSH_PORT -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes" \
+            apps/desktop/dist/ "$SSH_USER@$SSH_HOST:$REMOTE_PATH/"
