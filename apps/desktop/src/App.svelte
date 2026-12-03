@@ -21,6 +21,7 @@
   import RecoveryChoice from './components/RecoveryChoice.svelte';
   import DMList from './components/DMList.svelte';
   import DMChatArea from './components/DMChatArea.svelte';
+  import FriendsPanel from './components/FriendsPanel.svelte';
   import CallOverlay from './components/CallOverlay.svelte';
   import VoiceChannelView from './components/VoiceChannelView.svelte';
   import { initCallSignaling } from './lib/calls';
@@ -38,6 +39,10 @@
   let activeServer: string | null = null;
   let activeChannel: Channel | null = null;
   let activeConversation: Conversation | null = null;
+  // The "Friends" tab in the DM sidebar -- its own pane, distinct from any
+  // one conversation, so it's tracked separately rather than as a special
+  // `activeConversation` value.
+  let showFriends = false;
   let showRoster = false;
   let showAccountSettings = false;
 
@@ -141,6 +146,7 @@
     activeServer = event.detail;
     activeChannel = null;
     activeConversation = null;
+    showFriends = false;
     mobileView = 'nav';
   }
 
@@ -151,6 +157,13 @@
 
   function handleConversationSelected(event: CustomEvent<Conversation>) {
     activeConversation = event.detail;
+    showFriends = false;
+    mobileView = 'chat';
+  }
+
+  function handleShowFriends() {
+    showFriends = true;
+    activeConversation = null;
     mobileView = 'chat';
   }
 
@@ -191,6 +204,7 @@
     activeServer = null;
     activeChannel = null;
     activeConversation = null;
+    showFriends = false;
     checkedEncryptionSetup = false;
     resetDeviceEncryptionSetup();
     mobileView = 'nav';
@@ -327,7 +341,9 @@
         <!-- No server selected: Direct Messages list -->
         <DMList
           activeConversation={activeConversation?.id ?? null}
+          friendsActive={showFriends}
           on:conversationSelected={handleConversationSelected}
+          on:showFriends={handleShowFriends}
           on:logout={handleLogout}
         />
       {/if}
@@ -371,6 +387,8 @@
           {currentUser}
           on:back={() => (mobileView = 'nav')}
         />
+      {:else if showFriends}
+        <FriendsPanel on:openConversation={handleConversationSelected} />
       {:else if activeServer}
         <!-- Empty state when server is selected but no channel (desktop only; see note above) -->
         <div class="flex-1 flex flex-col items-center justify-center text-[#00aa00] terminal-glow">
