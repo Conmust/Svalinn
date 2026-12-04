@@ -389,6 +389,14 @@ async fn main() {
             "/api/v1/friends/requests/:request_id",
             delete(routes::friends::delete_friend_request),
         )
+        .route(
+            "/api/v1/friends/invite-code",
+            get(routes::friends::get_or_create_invite_code).post(routes::friends::regenerate_invite_code),
+        )
+        .route(
+            "/api/v1/friends/invite-code/:code",
+            get(routes::friends::preview_invite_code).post(routes::friends::redeem_invite_code),
+        )
 
         // --- Emoji Routes ---
         .route(
