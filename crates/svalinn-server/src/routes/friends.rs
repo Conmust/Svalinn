@@ -436,7 +436,8 @@ pub async fn preview_invite_code(
 
     let mut preview: InviteCodePreview = sqlx::query_as(
         r#"
-        SELECT id, username, avatar_url, badge_emblem, is_site_owner, has_beta_badge
+        SELECT id, username, avatar_url, badge_emblem,
+               COALESCE(site_role = 'owner', false) AS is_site_owner, has_beta_badge
         FROM users
         WHERE friend_invite_code = $1 AND banned_at IS NULL
         "#,
