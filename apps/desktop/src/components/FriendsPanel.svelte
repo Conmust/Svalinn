@@ -8,7 +8,9 @@
 
 <script lang="ts">
   import { onMount, onDestroy, createEventDispatcher } from 'svelte';
+  import QRCode from 'qrcode';
   import { wsClient } from '../lib/websocket';
+  import { apiBase } from '../lib/api';
   import {
     fetchFriends,
     fetchFriendRequests,
@@ -54,6 +56,30 @@
   let myCodeBusy = false;
   let myCodeError = '';
   let myCodeCopied = false;
+  let myLinkCopied = false;
+  let showMyQr = false;
+  let myQrDataUrl = '';
+
+  // The public landing page at `/invite/:code` (see `routes::friends`'s
+  // `invite_landing_page` on the server) is what makes the code actually
+  // useful as a link or QR: someone who scans it off a phone has no
+  // Svalinn session to call the normal, authenticated preview endpoint
+  // with, so it has to lead somewhere that doesn't need one.
+  $: myInviteLink = myCode ? `${apiBase()}/invite/${myCode}` : '';
+
+  // Regenerated lazily, only once someone actually opens the QR, rather
+  // than on every keystroke-adjacent re-render of this component.
+  async function handleToggleQr() {
+    showMyQr = !showMyQr;
+    if (showMyQr && myInviteLink && !myQrDataUrl) {
+      try {
+        myQrDataUrl = await QRCode.toDataURL(myInviteLink);
+      } catch {
+        // Leave myQrDataUrl empty -- the link and the raw code are both
+        // still shown and usable without the image.
+      }
+    }
+  }
 
   // Redeeming someone else's code
   let codeInput = '';
@@ -80,6 +106,17 @@
     myCodeError = '';
     try {
       myCode = await regenerateMyInviteCode();
+      // The old code's QR image (and link) is now stale -- drop it, and
+      // regenerate right away if the QR view is currently open, so it
+      // never silently keeps showing one that no longer works.
+      myQrDataUrl = '';
+      if (showMyQr) {
+        try {
+          myQrDataUrl = await QRCode.toDataURL(myInviteLink);
+        } catch {
+          // Link and raw code are still shown and usable without the image.
+        }
+      }
     } catch (e: any) {
       myCodeError = e.message || 'Failed to regenerate invite code';
     } finally {
@@ -95,6 +132,17 @@
     } catch {
       // Clipboard access can fail silently (permissions, non-HTTPS
       // context); the code is still shown on screen for manual copy.
+    }
+  }
+
+  async function handleCopyLink() {
+    try {
+      await navigator.clipboard.writeText(myInviteLink);
+      myLinkCopied = true;
+      setTimeout(() => (myLinkCopied = false), 1500);
+    } catch {
+      // Same fallback as handleCopyCode: the link is still shown (and, if
+      // the QR view is open, the QR itself) for manual copy/scan.
     }
   }
 
@@ -363,6 +411,24 @@
                 Regenerate
               </button>
             </div>
+            <div class="flex items-center gap-2 mt-2">
+              <button type="button" class="flex-1 px-3 py-2 text-xs border border-[#00aa00] text-[#00aa00] hover:border-[#00ff00] hover:text-[#00ff00] transition-all" on:click={handleCopyLink}>
+                {myLinkCopied ? 'Copied!' : 'Copy link'}
+              </button>
+              <button type="button" class="flex-1 px-3 py-2 text-xs border border-[#00aa00] text-[#00aa00] hover:border-[#00ff00] hover:text-[#00ff00] transition-all" on:click={handleToggleQr}>
+                {showMyQr ? 'Hide QR' : 'Show QR'}
+              </button>
+            </div>
+            {#if showMyQr}
+              <div class="flex flex-col items-center gap-2 mt-3 p-3 border border-[#00aa00]/40">
+                {#if myQrDataUrl}
+                  <img src={myQrDataUrl} alt="QR code for your Svalinn invite link" class="w-40 h-40 bg-white p-2" />
+                {:else}
+                  <div class="text-xs text-[#00aa00]">Generating…</div>
+                {/if}
+                <p class="text-[0.65rem] text-[#00aa00] text-center break-all">{myInviteLink}</p>
+              </div>
+            {/if}
           {/if}
           {#if myCodeError}
             <div class="text-xs text-red-500 terminal-glow mt-2">{'>'} {myCodeError}</div>

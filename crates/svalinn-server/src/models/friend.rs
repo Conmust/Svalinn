@@ -54,3 +54,14 @@ pub struct InviteCodePreview {
     pub is_site_owner: bool,
     pub has_beta_badge: bool,
 }
+
+/// What the *public*, no-login-required invite-code landing page shows --
+/// just enough for someone who scanned a QR code or opened a shared link
+/// to recognize who they'd be adding before they bother opening the app.
+/// Deliberately much thinner than `InviteCodePreview`: no avatar (signing
+/// one needs a session, which an anonymous caller doesn't have), no id,
+/// no badges -- a username is already everything this page needs to say.
+#[derive(Debug, Serialize, FromRow)]
+pub struct PublicInviteCodePreview {
+    pub username: String,
+}

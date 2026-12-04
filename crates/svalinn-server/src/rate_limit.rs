@@ -56,6 +56,15 @@ pub const INVITES_PER_USER: Rule = Rule { name: "invite-user", limit: 20, window
 /// someone else's personal "add me" code the same way `INVITES_PER_USER`
 /// stops guessing server invite codes).
 pub const FRIEND_CODE_PER_USER: Rule = Rule { name: "friend-code-user", limit: 20, window: Duration::from_secs(10 * 60) };
+/// The public (no-login-required) friend-invite-code preview, by IP
+/// address -- this is the one that actually stops code-guessing for that
+/// endpoint, since there's no user_id to key on. Looser than
+/// `FRIEND_CODE_PER_USER` for the same reason `FORGOT_PASSWORD_PER_IP` is
+/// looser than its per-account counterpart: a shared IP legitimately
+/// looking up a handful of different invite links shouldn't collide with
+/// itself.
+pub const FRIEND_CODE_PREVIEW_PER_IP: Rule =
+    Rule { name: "friend-code-preview-ip", limit: 30, window: Duration::from_secs(10 * 60) };
 
 /// Wrong current passwords when changing email or password, per user.
 pub const REAUTH_FAILURES_PER_USER: Rule = Rule { name: "reauth-user", limit: 5, window: Duration::from_secs(15 * 60) };
