@@ -39,6 +39,41 @@ export interface Conversation {
   participant_is_site_owner: boolean;
   participant_has_beta_badge: boolean;
   has_unread: boolean;
+  /** `null`/missing = no disappearing-messages timer (every message kept
+   * indefinitely, the default). Otherwise one of `DISAPPEARING_PRESETS`'
+   * `seconds` values -- see `routes::conversations::set_disappearing_timer`. */
+  disappearing_seconds?: number | null;
+}
+
+/** The fixed set of disappearing-messages durations the server accepts
+ * (`ALLOWED_DISAPPEARING_SECONDS` in `routes::conversations`), plus the
+ * "off" option. Kept here, not invented ad hoc in the UI, so the dropdown
+ * can never offer a value the server would reject. */
+export const DISAPPEARING_PRESETS: Array<{ label: string; seconds: number | null }> = [
+  { label: 'Off', seconds: null },
+  { label: '30 seconds', seconds: 30 },
+  { label: '5 minutes', seconds: 5 * 60 },
+  { label: '1 hour', seconds: 60 * 60 },
+  { label: '1 day', seconds: 24 * 60 * 60 },
+  { label: '1 week', seconds: 7 * 24 * 60 * 60 },
+  { label: '4 weeks', seconds: 4 * 7 * 24 * 60 * 60 },
+];
+
+export async function setDisappearingTimer(
+  conversationId: string,
+  disappearingSeconds: number | null
+): Promise<{ disappearing_seconds: number | null }> {
+  const response = await apiFetch(`${apiBase()}/api/v1/conversations/${conversationId}/disappearing-timer`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+    body: JSON.stringify({ disappearing_seconds: disappearingSeconds }),
+  });
+
+  if (!response.ok) {
+    throw new Error('Failed to update the disappearing-messages timer');
+  }
+
+  return response.json();
 }
 
 export async function fetchUserConversations(): Promise<Conversation[]> {

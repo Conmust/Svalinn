@@ -17,7 +17,7 @@ use crate::db::Database;
 use crate::errors::AppError;
 use crate::extractors::auth::{CurrentSession, CurrentUser};
 use crate::files::sign_opt;
-use crate::models::conversation::ConversationWithParticipant;
+use crate::models::conversation::{ConversationWithParticipant, DisappearingTimer};
 use crate::models::device::{EncryptedRecipient, MessageRecipientPayload, ParticipantDevice};
 use crate::models::message::BroadcastMessage;
 
@@ -42,7 +42,8 @@ const CONVERSATION_COLUMNS: &str = r#"
         WHERE m.conversation_id = c.id
           AND m.user_id != $1
           AND m.created_at > COALESCE(cr.last_read_at, '-infinity'::timestamptz)
-    ) AS has_unread
+    ) AS has_unread,
+    c.disappearing_seconds
 "#;
 
 /// Joins a conversation to its other participant (and that user's row), and
@@ -208,6 +209,73 @@ pub async fn create_or_get_conversation(
     let mut conversation = fetch_conversation(&db, conversation_id, user_id).await?;
     sign_opt(&mut conversation.participant_avatar_url, user_id, session_id);
     Ok(Json(conversation))
+}
+
+/// Allowed disappearing-messages TTLs, in seconds -- the same preset set
+/// Signal/Telegram expose (off, 30s, 5m, 1h, 1d, 1w, 4w), rather than
+/// accepting an arbitrary caller-supplied integer. A fixed, named set
+/// keeps `dm_retention.rs`'s sweep cost predictable and rules out a
+/// client coaxing the server into an effectively-immediate-delete TTL.
+pub const ALLOWED_DISAPPEARING_SECONDS: &[i32] =
+    &[30, 5 * 60, 60 * 60, 24 * 60 * 60, 7 * 24 * 60 * 60, 4 * 7 * 24 * 60 * 60];
+
+#[derive(Deserialize)]
+pub struct SetDisappearingTimerRequest {
+    /// `None`/`null` turns the timer off. A `Some` value must be one of
+    /// `ALLOWED_DISAPPEARING_SECONDS`.
+    pub disappearing_seconds: Option<i32>,
+}
+
+/// PUT /api/v1/conversations/:conversation_id/disappearing-timer
+///
+/// Either participant can set or clear this conversation's disappearing-
+/// messages timer -- a shared setting for the conversation (like Signal's),
+/// not a per-user preference. Broadcasts `disappearing_timer_changed` to
+/// both participants so an open chat window updates immediately instead
+/// of needing a refresh. See `dm_retention.rs` for the sweep that actually
+/// acts on this.
+pub async fn set_disappearing_timer(
+    State(db): State<Database>,
+    CurrentUser(user_id): CurrentUser,
+    Path(conversation_id): Path<Uuid>,
+    Json(payload): Json<SetDisappearingTimerRequest>,
+) -> Result<Json<DisappearingTimer>, AppError> {
+    require_participant(&db, conversation_id, user_id).await?;
+
+    if let Some(secs) = payload.disappearing_seconds {
+        if !ALLOWED_DISAPPEARING_SECONDS.contains(&secs) {
+            return Err(AppError::BadRequest("Unsupported disappearing-messages duration".into()));
+        }
+    }
+
+    let updated: DisappearingTimer = sqlx::query_as(
+        "UPDATE conversations SET disappearing_seconds = $1 WHERE id = $2 RETURNING disappearing_seconds",
+    )
+    .bind(payload.disappearing_seconds)
+    .bind(conversation_id)
+    .fetch_one(&db.pool)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let participants: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM conversation_participants WHERE conversation_id = $1",
+    )
+    .bind(conversation_id)
+    .fetch_all(&db.pool)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let _ = db.message_tx.send(BroadcastMessage::to_users(
+        "disappearing_timer_changed",
+        serde_json::json!({
+            "conversation_id": conversation_id,
+            "disappearing_seconds": updated.disappearing_seconds,
+            "changed_by": user_id,
+        }),
+        participants,
+    ));
+
+    Ok(Json(updated))
 }
 
 /// A direct message within a conversation. Mirrors `routes::messages::Message`

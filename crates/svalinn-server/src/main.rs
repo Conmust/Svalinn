@@ -11,6 +11,7 @@ mod billing_sweep;
 mod blind_tokens;
 mod db;
 mod disposable_email;
+mod dm_retention;
 mod email_delivery;
 mod email_privacy;
 mod errors;
@@ -31,7 +32,7 @@ mod routes;
 
 use axum::{
     extract::DefaultBodyLimit,
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
     Router,
 };
 
@@ -119,6 +120,12 @@ async fn main() {
     // exempting messages a current member still hasn't read (see
     // retention.rs for the exact rule and why it has its own limits).
     retention::spawn_sweeper(db.clone());
+
+    // Deletes a DM message once it's older than its conversation's
+    // disappearing-messages timer, if one is set (Stage A of
+    // docs/metadata-minimization-plan.md; see dm_retention.rs). A
+    // conversation with no timer is untouched, same as before this existed.
+    dm_retention::spawn_sweeper(db.clone());
 
     // Loads (or mints, first run) each tier's blind-signing keypair.
     blind_tokens::init_keys(&db)
@@ -366,6 +373,10 @@ async fn main() {
         .route(
             "/api/v1/conversations/:conversation_id/participant-devices",
             get(routes::conversations::get_participant_devices),
+        )
+        .route(
+            "/api/v1/conversations/:conversation_id/disappearing-timer",
+            put(routes::conversations::set_disappearing_timer),
         )
 
         // --- Friends Routes ---
