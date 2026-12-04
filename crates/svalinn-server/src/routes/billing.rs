@@ -116,18 +116,27 @@ pub async fn create_checkout(
     let unit_amount_cents = price_cents_for(&payload.tier)
         .ok_or_else(|| AppError::BadRequest("Invalid tier".into()))?;
 
-    let (email, existing_customer_id): (Option<String>, Option<String>) =
-        sqlx::query_as("SELECT email, stripe_customer_id FROM users WHERE id = $1")
+    // `email` is the legacy plaintext column: it's cleared for every
+    // account by the one-time `backfill_email_privacy` startup routine
+    // (see migration 0037 and main.rs), so it's NULL here for everyone,
+    // not just an edge case. The real address lives encrypted in
+    // `email_encrypted` -- decrypt it the same way `get_account` and
+    // friends do, rather than querying the dead column.
+    let (email_encrypted, existing_customer_id): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT email_encrypted, stripe_customer_id FROM users WHERE id = $1")
             .bind(user_id)
             .fetch_one(&db.pool)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let email = email.ok_or_else(|| {
-        AppError::BadRequest(
-            "Add an email to your account before subscribing with a card -- Stripe needs one on file.".into(),
-        )
-    })?;
+    let email = email_encrypted
+        .as_deref()
+        .and_then(|e| crate::email_privacy::decrypt(e).ok())
+        .ok_or_else(|| {
+            AppError::BadRequest(
+                "Add an email to your account before subscribing with a card -- Stripe needs one on file.".into(),
+            )
+        })?;
 
     let customer_id = match existing_customer_id {
         Some(id) => id,
@@ -467,12 +476,49 @@ mod tests {
             .expect("failed to read back test user")
     }
 
-    /// A user with no email on file -- allowed since migration 0037 made
-    /// `users.email` nullable for privacy. Regression fixture for the bug
-    /// where `create_checkout`'s lookup query decoded this column as a
-    /// plain `String` instead of `Option<String>` and panicked with
-    /// "error occurred while decoding column 0: unexpected null" the
-    /// moment such a user clicked "Subscribe with card".
+    /// Both secrets are read once per test binary (OnceLock) -- same
+    /// pattern as users.rs's/auth.rs's own copy of this helper. Needed
+    /// because `create_checkout` decrypts `email_encrypted` via
+    /// `email_privacy`.
+    fn ensure_test_secrets() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            dotenvy::dotenv().ok();
+            crate::email_privacy::init_keys("development")
+                .expect("test .env must set EMAIL_ENCRYPTION_KEY/EMAIL_BLIND_INDEX_PEPPER");
+        });
+    }
+
+    /// A user whose legacy plaintext `email` column is NULL but who does
+    /// have a real, encrypted address on file in `email_encrypted` -- the
+    /// normal shape for every account today, now that the one-time
+    /// `backfill_email_privacy` startup routine (migration 0037) clears
+    /// the plaintext column for everyone, not just an edge case.
+    async fn create_user_with_encrypted_email(db: &Database, email: &str) -> uuid::Uuid {
+        ensure_test_secrets();
+        let id = uuid::Uuid::new_v4();
+        let email_encrypted = crate::email_privacy::encrypt(email);
+        sqlx::query(
+            r#"
+            INSERT INTO users (id, username, email, email_encrypted, password_hash)
+            VALUES ($1, $2, NULL, $3, 'test-hash')
+            "#,
+        )
+        .bind(id)
+        .bind(format!("encrypted-email-test-{id}"))
+        .bind(&email_encrypted)
+        .execute(&db.pool)
+        .await
+        .expect("failed to insert test user with an encrypted email");
+        id
+    }
+
+    /// A user with no email at all -- neither the legacy plaintext column
+    /// nor `email_encrypted` is set. Regression fixture for the bug where
+    /// `create_checkout`'s lookup query decoded the (always-NULL) legacy
+    /// `email` column as a plain `String` instead of `Option<String>` and
+    /// panicked with "error occurred while decoding column 0: unexpected
+    /// null" the moment *any* account clicked "Subscribe with card".
     async fn create_user_without_email(db: &Database) -> uuid::Uuid {
         let id = uuid::Uuid::new_v4();
         sqlx::query(
@@ -594,14 +640,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn checkout_lookup_query_does_not_panic_on_a_null_email() {
+    async fn checkout_lookup_query_does_not_panic_on_a_null_legacy_email() {
         let db = test_db().await;
         let user_id = create_user_without_email(&db).await;
 
-        // This is the exact query `create_checkout` runs. Decoding it
-        // into `(Option<String>, Option<String>)` must succeed even
-        // though `email` is NULL -- decoding into a bare `String` for
-        // column 0 is what used to panic here.
+        // The legacy plaintext `email` column is NULL for every account
+        // (see create_user_without_email's doc comment), so decoding it
+        // into `(Option<String>, Option<String>)` must succeed -- decoding
+        // into a bare `String` for column 0 is what used to panic here.
         let (email, customer_id): (Option<String>, Option<String>) =
             sqlx::query_as("SELECT email, stripe_customer_id FROM users WHERE id = $1")
                 .bind(user_id)
@@ -611,5 +657,28 @@ mod tests {
 
         assert_eq!(email, None);
         assert_eq!(customer_id, None);
+    }
+
+    #[tokio::test]
+    async fn checkout_recovers_the_real_email_from_the_encrypted_column() {
+        let db = test_db().await;
+        let user_id = create_user_with_encrypted_email(&db, "checkout-test@example.invalid").await;
+
+        // This is the query `create_checkout` actually runs post-fix: the
+        // real address lives in `email_encrypted`, not the dead legacy
+        // `email` column, so this must decrypt back to the original
+        // address rather than falling through to the "no email" error.
+        let (email_encrypted, _customer_id): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT email_encrypted, stripe_customer_id FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(&db.pool)
+                .await
+                .expect("query should decode cleanly");
+
+        let email = email_encrypted
+            .as_deref()
+            .and_then(|e| crate::email_privacy::decrypt(e).ok());
+
+        assert_eq!(email.as_deref(), Some("checkout-test@example.invalid"));
     }
 }
