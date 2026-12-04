@@ -94,6 +94,15 @@ pub enum BillingError {
     Rejected(String),
     #[error("invalid webhook signature")]
     BadSignature,
+    /// Stripe's `resource_missing` on the `customer` param specifically --
+    /// the stored `stripe_customer_id` doesn't exist on this Stripe
+    /// account/mode anymore (deleted in the Dashboard, or the account's
+    /// keys were swapped, e.g. test <-> live, after the id was saved).
+    /// Split out from the generic `Rejected` so callers that can recover
+    /// (by minting a fresh customer and retrying) can do that instead of
+    /// just surfacing a dead end to the user.
+    #[error("no such Stripe customer: {0}")]
+    CustomerNotFound(String),
 }
 
 fn client() -> Result<&'static reqwest::Client, BillingError> {
@@ -116,12 +125,17 @@ async fn post_form(path: &str, form: &[(&str, &str)]) -> Result<serde_json::Valu
     let status = res.status();
     let body: serde_json::Value = res.json().await.unwrap_or(serde_json::Value::Null);
     if !status.is_success() {
-        let message = body
-            .get("error")
+        let error = body.get("error");
+        let message = error
             .and_then(|e| e.get("message"))
             .and_then(|m| m.as_str())
             .unwrap_or("unknown error")
             .to_string();
+        let code = error.and_then(|e| e.get("code")).and_then(|c| c.as_str());
+        let param = error.and_then(|e| e.get("param")).and_then(|p| p.as_str());
+        if code == Some("resource_missing") && param == Some("customer") {
+            return Err(BillingError::CustomerNotFound(message));
+        }
         return Err(BillingError::Rejected(message));
     }
     Ok(body)
