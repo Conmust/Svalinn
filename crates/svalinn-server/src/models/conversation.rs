@@ -18,6 +18,14 @@ pub struct Conversation {
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct DisappearingTimer {
+    /// `None` means off -- the conversation keeps every message
+    /// indefinitely, same as before Stage A existed.
+    pub disappearing_seconds: Option<i32>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct ConversationWithParticipant {
     pub id: Uuid,
     pub created_at: DateTime<Utc>,
@@ -36,4 +44,9 @@ pub struct ConversationWithParticipant {
     pub participant_has_beta_badge: bool,
     pub participant_is_site_owner: bool,
     pub has_unread: bool,
+    /// `None` = no disappearing-messages timer set (the default; every
+    /// message is kept indefinitely, same as before Stage A). See
+    /// `routes::conversations::set_disappearing_timer` and
+    /// `dm_retention.rs`.
+    pub disappearing_seconds: Option<i32>,
 }

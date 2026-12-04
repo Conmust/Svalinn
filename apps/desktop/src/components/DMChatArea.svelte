@@ -16,6 +16,8 @@
     fetchConversationMessages,
     sendDirectMessage,
     SendDirectMessageError,
+    setDisappearingTimer,
+    DISAPPEARING_PRESETS,
   } from '../lib/conversations';
   import {
     encryptForRecipient,
@@ -29,7 +31,7 @@
   } from '../lib/crypto';
   import { encryptMessage, decryptMessage, RatchetNotSupportedError, b64, fromB64, type RatchetEnvelope } from '../lib/ratchet';
   import { getCachedPlaintext, cachePlaintext } from '../lib/message-history';
-  import { getCachedConversationMessages, cacheConversationMessages, type CachedDmMessage } from '../lib/message-cache';
+  import { getCachedConversationMessages, cacheConversationMessages, deleteCachedConversationMessage, type CachedDmMessage } from '../lib/message-cache';
   import { activeDeviceKeypair, deviceEncryptionReady } from '../lib/recovery';
   import { fetchParticipantDevices, type ParticipantDevice } from '../lib/devices';
   import { uploadFile } from '../lib/messages';
@@ -74,6 +76,24 @@
   export let participantId: string = '';
   export let participantUsername: string = '';
   export let participantPublicKey: string | null | undefined = null;
+  /** Initial value from the `Conversation` the parent already has (its
+   * own `disappearing_seconds`) -- kept live afterward by the
+   * `disappearing_timer_changed` broadcast below, since either participant
+   * can change it from their own client. */
+  export let disappearingSeconds: number | null = null;
+
+  // Resyncs if the parent re-passes a different conversation's value (e.g.
+  // switching DMs) -- a plain `export let` default only applies once, on
+  // creation, and this component is reused across conversations rather
+  // than recreated per-conversation (see `conversationId`'s own handling
+  // below, which already has to deal with the same reuse).
+  let currentConversationId = conversationId;
+  let localDisappearingSeconds = disappearingSeconds;
+  let changingDisappearingTimer = false;
+  $: if (conversationId !== currentConversationId) {
+    currentConversationId = conversationId;
+    localDisappearingSeconds = disappearingSeconds;
+  }
 
   const dispatch = createEventDispatcher();
   // No longer read in this component now that the sending device's own
@@ -630,6 +650,46 @@
     typingTracker.see(data.user_id);
   }
 
+  // Fired both by a direct delete (once one exists) and by
+  // `dm_retention.rs`'s disappearing-messages sweep -- same event, same
+  // handling either way, mirroring `ChatArea.svelte`'s `onMessageDeleted`.
+  // `conversation_id` is included (unlike the channel version, which has
+  // no cross-channel ambiguity to resolve) because this component stays
+  // mounted across different conversations; without the check, a sweep
+  // deleting a message in some OTHER open conversation could pull a
+  // same-id coincidence... in practice ids are UUIDs so that's moot, but
+  // the check is free and matches `onNewDirectMessage`'s own guard above.
+  function onMessageDeleted(data: { message_id: string; conversation_id?: string }) {
+    if (data.conversation_id && data.conversation_id !== conversationId) return;
+    rawMessages = rawMessages.filter(m => m.id !== data.message_id);
+    void deleteCachedConversationMessage(data.message_id);
+  }
+
+  function onDisappearingTimerChanged(data: { conversation_id: string; disappearing_seconds: number | null }) {
+    if (data.conversation_id !== conversationId) return;
+    localDisappearingSeconds = data.disappearing_seconds;
+  }
+
+  function onDisappearingSelectChange(e: Event) {
+    const raw = (e.currentTarget as HTMLSelectElement).value;
+    void handleChangeDisappearingTimer(raw === '' ? null : Number(raw));
+  }
+
+  async function handleChangeDisappearingTimer(seconds: number | null) {
+    if (seconds === localDisappearingSeconds || changingDisappearingTimer) return;
+    changingDisappearingTimer = true;
+    const previous = localDisappearingSeconds;
+    localDisappearingSeconds = seconds; // optimistic; corrected below on failure
+    try {
+      await setDisappearingTimer(conversationId, seconds);
+    } catch (e) {
+      console.error('Failed to update the disappearing-messages timer:', e);
+      localDisappearingSeconds = previous;
+    } finally {
+      changingDisappearingTimer = false;
+    }
+  }
+
   $: if (conversationId) typingTracker.reset();
 
   // The sender gets their message both from the POST response and from the
@@ -643,11 +703,15 @@
     wsClient.connect();
     wsClient.on('new_direct_message', onNewDirectMessage);
     wsClient.on('typing', onTyping);
+    wsClient.on('message_deleted', onMessageDeleted);
+    wsClient.on('disappearing_timer_changed', onDisappearingTimerChanged);
   });
 
   onDestroy(() => {
     wsClient.off('new_direct_message', onNewDirectMessage);
     wsClient.off('typing', onTyping);
+    wsClient.off('message_deleted', onMessageDeleted);
+    wsClient.off('disappearing_timer_changed', onDisappearingTimerChanged);
     typingTracker.destroy();
     for (const url of createdObjectUrls) URL.revokeObjectURL(url);
   });
@@ -1075,6 +1139,18 @@
     </div>
 
     {#if participantId}
+      <select
+        class="flex-shrink-0 bg-black border border-[#00ff00] text-[#00ff00] text-xs px-1 py-1 terminal-glow max-w-[7rem]"
+        aria-label="Disappearing messages"
+        title="Disappearing messages"
+        disabled={changingDisappearingTimer}
+        value={localDisappearingSeconds ?? ''}
+        on:change={onDisappearingSelectChange}
+      >
+        {#each DISAPPEARING_PRESETS as preset}
+          <option value={preset.seconds ?? ''}>⏱ {preset.label}</option>
+        {/each}
+      </select>
       <button
         type="button"
         class="w-7 h-7 flex-shrink-0 flex items-center justify-center border border-[#00ff00] text-[#00ff00] hover:bg-[#00ff00] hover:text-black transition-all terminal-glow"

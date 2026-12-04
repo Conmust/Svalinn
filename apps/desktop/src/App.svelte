@@ -384,6 +384,7 @@
           participantId={activeConversation.participant_id}
           participantUsername={activeConversation.participant_username}
           participantPublicKey={activeConversation.participant_public_key}
+          disappearingSeconds={activeConversation.disappearing_seconds ?? null}
           {currentUser}
           on:back={() => (mobileView = 'nav')}
         />
