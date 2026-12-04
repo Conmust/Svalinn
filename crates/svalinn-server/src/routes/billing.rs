@@ -116,12 +116,18 @@ pub async fn create_checkout(
     let unit_amount_cents = price_cents_for(&payload.tier)
         .ok_or_else(|| AppError::BadRequest("Invalid tier".into()))?;
 
-    let (email, existing_customer_id): (String, Option<String>) =
+    let (email, existing_customer_id): (Option<String>, Option<String>) =
         sqlx::query_as("SELECT email, stripe_customer_id FROM users WHERE id = $1")
             .bind(user_id)
             .fetch_one(&db.pool)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let email = email.ok_or_else(|| {
+        AppError::BadRequest(
+            "Add an email to your account before subscribing with a card -- Stripe needs one on file.".into(),
+        )
+    })?;
 
     let customer_id = match existing_customer_id {
         Some(id) => id,
@@ -461,6 +467,28 @@ mod tests {
             .expect("failed to read back test user")
     }
 
+    /// A user with no email on file -- allowed since migration 0037 made
+    /// `users.email` nullable for privacy. Regression fixture for the bug
+    /// where `create_checkout`'s lookup query decoded this column as a
+    /// plain `String` instead of `Option<String>` and panicked with
+    /// "error occurred while decoding column 0: unexpected null" the
+    /// moment such a user clicked "Subscribe with card".
+    async fn create_user_without_email(db: &Database) -> uuid::Uuid {
+        let id = uuid::Uuid::new_v4();
+        sqlx::query(
+            r#"
+            INSERT INTO users (id, username, email, password_hash)
+            VALUES ($1, $2, NULL, 'test-hash')
+            "#,
+        )
+        .bind(id)
+        .bind(format!("no-email-test-{id}"))
+        .execute(&db.pool)
+        .await
+        .expect("failed to insert test user without an email");
+        id
+    }
+
     fn paid_invoice_object(user_id: uuid::Uuid, tier: &str, duration_days: u32) -> serde_json::Value {
         json!({
             "id": "in_test",
@@ -563,5 +591,25 @@ mod tests {
         assert_eq!(tier, "guild");
         let expires_at = expires_at.expect("expiry should be unchanged, not cleared");
         assert!((expires_at - existing_expiry).num_minutes().abs() < 1);
+    }
+
+    #[tokio::test]
+    async fn checkout_lookup_query_does_not_panic_on_a_null_email() {
+        let db = test_db().await;
+        let user_id = create_user_without_email(&db).await;
+
+        // This is the exact query `create_checkout` runs. Decoding it
+        // into `(Option<String>, Option<String>)` must succeed even
+        // though `email` is NULL -- decoding into a bare `String` for
+        // column 0 is what used to panic here.
+        let (email, customer_id): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT email, stripe_customer_id FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(&db.pool)
+                .await
+                .expect("query should decode cleanly, not panic, on a NULL email");
+
+        assert_eq!(email, None);
+        assert_eq!(customer_id, None);
     }
 }
