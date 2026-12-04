@@ -770,14 +770,37 @@ pub async fn send_conversation_message(
     Ok(Json(message))
 }
 
-/// The old plaintext / single-device-encrypted send path, unchanged in
-/// behavior from before per-device fan-out existed.
+/// The old single-device-encrypted send path, unchanged in behavior from
+/// before per-device fan-out existed -- EXCEPT that it no longer accepts a
+/// genuinely plaintext `content` (see the `is_encrypted` check below). It
+/// still exists only so old message history (rows already in `messages`
+/// from before fan-out shipped) keeps reading back correctly; the current
+/// desktop client never calls this path for a new send -- both of
+/// `DMChatArea.svelte`'s send sites always populate `encrypted_for` and go
+/// through `send_fanout_message` instead.
 async fn send_legacy_message(
     db: &Database,
     conversation_id: Uuid,
     user_id: Uuid,
     payload: &SendDirectMessageRequest,
 ) -> Result<Uuid, AppError> {
+    // DM content is never allowed to land in storage as plaintext, however
+    // it got here. `encrypted_for` being empty just means "not a fan-out
+    // send" -- it does NOT mean "plaintext is fine instead". A client
+    // skipping fan-out must still mark the message encrypted (the legacy
+    // `is_encrypted`/`nonce` pair) or the send is rejected outright, same
+    // "no silent plaintext fallback" invariant `DMChatArea.svelte` already
+    // enforces client-side, now also enforced at the one place that
+    // invariant actually matters: the server that would otherwise store
+    // the content forever.
+    if !payload.is_encrypted {
+        return Err(AppError::BadRequest(
+            "Direct messages must be encrypted: send encrypted_for (per-device fan-out) or \
+             is_encrypted with a nonce -- plaintext content is no longer accepted"
+                .into(),
+        ));
+    }
+
     let content = payload.content.clone().unwrap_or_default();
     if content.chars().count() > MAX_CONTENT_CHARS {
         return Err(AppError::BadRequest(format!("Messages can be at most {MAX_CONTENT_CHARS} characters")));
@@ -785,7 +808,7 @@ async fn send_legacy_message(
     if content.trim().is_empty() && payload.attachment_url.is_none() {
         return Err(AppError::BadRequest("Message cannot be empty".into()));
     }
-    if payload.is_encrypted && payload.nonce.as_deref().unwrap_or("").trim().is_empty() {
+    if payload.nonce.as_deref().unwrap_or("").trim().is_empty() {
         return Err(AppError::BadRequest("nonce is required for an encrypted message".into()));
     }
     // Encrypted attachments are only supported on the fan-out path (every
@@ -1362,8 +1385,8 @@ mod tests {
                 attachment_size: None,
                 attachment_mime_type: None,
                 attachment_nonce: None,
-                is_encrypted: false,
-                nonce: None,
+                is_encrypted: true,
+                nonce: Some("test-nonce".into()),
                 encrypted_for: None,
                 sender_device_id: None,
             }),
@@ -1389,6 +1412,60 @@ mod tests {
         let found = found.expect("the message sent by A should appear in B's view of the conversation");
         assert_eq!(found.content.as_deref(), Some("hello from A"));
         assert_eq!(found.user_id, user_a);
+
+        cleanup_test_user(&db, user_a).await;
+        cleanup_test_user(&db, user_b).await;
+        cleanup_test_conversation(&db, conversation_id).await;
+    }
+
+    /// The server itself -- not just the current desktop client -- refuses
+    /// a genuinely plaintext DM. Neither `encrypted_for` (fan-out) nor
+    /// `is_encrypted`/`nonce` (legacy) means an unencrypted send is a
+    /// payload this path should ever accept: a different client, a bug, or
+    /// a future regression must not be able to make an end run around the
+    /// client-side "never send plaintext" invariant by simply omitting
+    /// both.
+    #[tokio::test]
+    async fn legacy_send_rejects_genuinely_plaintext_content() {
+        let db = test_db().await;
+        let user_a = create_test_user(&db).await;
+        let user_b = create_test_user(&db).await;
+
+        let conversation_id = create_or_get_conversation(
+            State(db.clone()),
+            CurrentSession { user_id: user_a, session_id: Uuid::new_v4() },
+            Json(CreateConversationRequest { participant_id: user_b }),
+        )
+        .await
+        .expect("setup: creating conversation failed")
+        .0
+        .id;
+
+        let result = send_conversation_message(
+            State(db.clone()),
+            CurrentSession { user_id: user_a, session_id: Uuid::new_v4() },
+            Path(conversation_id),
+            Json(SendDirectMessageRequest {
+                content: Some("plaintext, no encryption at all".into()),
+                attachment_url: None,
+                attachment_filename: None,
+                attachment_size: None,
+                attachment_mime_type: None,
+                attachment_nonce: None,
+                is_encrypted: false,
+                nonce: None,
+                encrypted_for: None,
+                sender_device_id: None,
+            }),
+        )
+        .await;
+
+        match result {
+            Err(AppError::BadRequest(msg)) => {
+                assert!(msg.contains("must be encrypted"), "expected the plaintext-rejection message, got: {msg}");
+            }
+            other => panic!("expected AppError::BadRequest rejecting plaintext content, got {other:?}"),
+        }
 
         cleanup_test_user(&db, user_a).await;
         cleanup_test_user(&db, user_b).await;
@@ -1422,8 +1499,8 @@ mod tests {
                 attachment_size: None,
                 attachment_mime_type: None,
                 attachment_nonce: None,
-                is_encrypted: false,
-                nonce: None,
+                is_encrypted: true,
+                nonce: Some("test-nonce".into()),
                 encrypted_for: None,
                 sender_device_id: None,
             }),
@@ -2727,8 +2804,8 @@ mod tests {
                 attachment_size: None,
                 attachment_mime_type: None,
                 attachment_nonce: Some("file-nonce".into()),
-                is_encrypted: false,
-                nonce: None,
+                is_encrypted: true,
+                nonce: Some("test-nonce".into()),
                 encrypted_for: None,
                 sender_device_id: None,
             }),
@@ -2777,8 +2854,8 @@ mod tests {
                 attachment_size: None,
                 attachment_mime_type: None,
                 attachment_nonce: None,
-                is_encrypted: false,
-                nonce: None,
+                is_encrypted: true,
+                nonce: Some("test-nonce".into()),
                 encrypted_for: None,
                 sender_device_id: None,
             }),
