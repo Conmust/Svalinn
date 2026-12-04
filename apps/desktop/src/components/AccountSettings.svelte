@@ -755,7 +755,7 @@
 <svelte:window on:keydown={(e) => e.key === 'Escape' && dispatch('close')} />
 
 <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="account-title">
-  <div class="relative w-[520px] max-w-[92vw] max-h-[88vh] overflow-y-auto bg-black border-2 border-[#00ff00] shadow-[0_0_30px_rgba(0,255,0,0.4)]">
+  <div class="relative w-[520px] max-w-[92vw] max-h-[88vh] overflow-y-auto overflow-x-hidden custom-scrollbar bg-black border-2 border-[#00ff00] shadow-[0_0_30px_rgba(0,255,0,0.4)]">
     <div class="p-4 border-b border-[#00ff00] flex items-center justify-between">
       <h3 id="account-title" class="font-bold uppercase tracking-widest text-sm text-[#00ff00]">{'>'} Account Settings</h3>
       <button class="text-[#00ff00] hover:text-red-500" on:click={() => dispatch('close')} aria-label="Close account settings">✕</button>
@@ -818,7 +818,7 @@
           <span class="text-xs uppercase tracking-wider text-[#00ff00]">{patronTier}</span>
         </div>
 
-        <div class="flex gap-2">
+        <div class="flex flex-wrap gap-2">
           <select bind:value={checkoutTier} class="{input} flex-none w-32" disabled={checkoutBusy}>
             {#each SELF_SERVE_TIERS as t}<option value={t}>{t}</option>{/each}
           </select>
@@ -829,20 +829,14 @@
             {portalBusy ? 'Opening...' : 'Manage subscription'}
           </button>
         </div>
-        <p class="text-[11px] text-[#00aa00]">
-          Enterprise pricing is custom -- see the whitepaper's pricing table, or redeem a manually-minted receipt
-          below instead of subscribing here.
-        </p>
         {#if billingError}<div class="text-xs text-red-500">{'>'} {billingError}</div>{/if}
-      </section>
 
-      <section class="space-y-3">
         <h4 class="text-sm font-bold text-[#00ff00] uppercase tracking-wider">Redeem a patron token</h4>
         <p class="text-[11px] text-[#00aa00]">
           Have a one-time receipt from however you paid? Spend it here for a token, then redeem the token on
           whichever account you want upgraded -- the server has no way to connect the two.
         </p>
-        <div class="flex gap-2">
+        <div class="flex flex-wrap gap-2">
           <select bind:value={receiptTierToSpend} class="{input} flex-none w-32">
             {#each BLIND_TOKEN_TIERS as t}<option value={t}>{t}</option>{/each}
           </select>
@@ -850,7 +844,7 @@
             type="text"
             placeholder="Receipt token"
             bind:value={receiptTokenInput}
-            class="{input} flex-1"
+            class="{input} flex-1 min-w-[140px]"
             disabled={blindTokenBusy}
           />
           <button type="button" class="text-xs text-[#00ff00] underline disabled:opacity-50 whitespace-nowrap" disabled={blindTokenBusy} on:click={spendReceipt}>
@@ -873,6 +867,11 @@
 
         {#if blindTokenError}<div class="text-xs text-red-500">{'>'} {blindTokenError}</div>{/if}
         {#if blindTokenMessage}<div class="text-xs text-[#00ff00]">{'>'} {blindTokenMessage}</div>{/if}
+
+        <p class="text-[11px] text-[#00aa00]">
+          Enterprise pricing is custom -- see the whitepaper's pricing table, or mint a receipt below (site
+          owner) instead of subscribing here.
+        </p>
       </section>
 
       {#if isSiteOwner}
@@ -882,11 +881,11 @@
             After confirming a payment through whatever channel (cash, a voucher, anything), mint a one-time
             receipt here and hand it to whoever paid. It authorizes exactly one token for the chosen tier.
           </p>
-          <div class="flex gap-2">
+          <div class="flex flex-wrap gap-2">
             <select bind:value={mintTier} class="{input} flex-none w-32">
               {#each BLIND_TOKEN_TIERS as t}<option value={t}>{t}</option>{/each}
             </select>
-            <button type="button" class="text-xs text-[#00ff00] underline disabled:opacity-50" disabled={mintBusy} on:click={mintReceipt}>
+            <button type="button" class="text-xs text-[#00ff00] underline disabled:opacity-50 whitespace-nowrap" disabled={mintBusy} on:click={mintReceipt}>
               {mintBusy ? 'Minting...' : 'Mint receipt'}
             </button>
           </div>
@@ -1018,7 +1017,7 @@
               />
             </div>
             {#if totpError}<div class="text-xs text-red-500">{'>'} {totpError}</div>{/if}
-            <div class="flex gap-2">
+            <div class="flex flex-wrap gap-2">
               <button type="submit" class={submit} disabled={totpBusy}>{totpBusy ? 'Verifying...' : 'Confirm and enable'}</button>
               <button
                 type="button"
@@ -1039,7 +1038,7 @@
               <code class="text-[#00ff00] text-xs select-all">{code}</code>
             {/each}
           </div>
-          <div class="flex gap-2">
+          <div class="flex flex-wrap gap-2">
             <button
               type="button"
               class="px-3 py-2 border border-[#00aa00] text-[#00aa00] text-xs uppercase tracking-wider hover:border-[#00ff00] hover:text-[#00ff00]"
@@ -1232,7 +1231,7 @@
               <label for="recovery-confirm-passphrase" class={label}>Confirm passphrase</label>
               <input id="recovery-confirm-passphrase" type="password" bind:value={recoveryPassphraseConfirm} class={input} autocomplete="off" minlength="8" />
             </div>
-            <div class="flex gap-2">
+            <div class="flex flex-wrap gap-2">
               <button type="button" class={submit} on:click={confirmRecoverySetup} disabled={recoveryBusy}>
                 {recoveryBusy ? 'Saving...' : 'Save recovery backup'}
               </button>
@@ -1245,7 +1244,7 @@
               {'>'} Recovery backup is set up.
               <div class="text-[10px] text-[#00aa00]">Last updated {new Date(keyBackup.updated_at).toLocaleDateString()}</div>
             </div>
-            <div class="flex gap-2 shrink-0">
+            <div class="flex flex-wrap gap-2 shrink-0">
               <button type="button" class="text-xs text-[#00ff00] underline" on:click={openRecoveryForm} disabled={recoveryBusy}>Change passphrase</button>
               <button type="button" class="text-xs text-red-500 underline" on:click={handleRemoveBackup} disabled={recoveryBusy}>Remove</button>
             </div>
@@ -1274,7 +1273,7 @@
                 />
               </div>
               {#if recoverError}<div class="text-xs text-red-500">{'>'} {recoverError}</div>{/if}
-              <div class="flex gap-2">
+              <div class="flex flex-wrap gap-2">
                 <button type="button" class={submit} on:click={confirmRecoverFromBackup} disabled={recoverBusy || !recoverPassphrase}>
                   {recoverBusy ? 'Recovering...' : 'Recover my key'}
                 </button>
