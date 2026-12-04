@@ -700,7 +700,7 @@ mod tests {
         let err = preview_invite_code(State(db.clone()), fake_session(b), Path(old_code))
             .await
             .expect_err("the old code should no longer resolve to anyone");
-        assert!(matches!(err, AppError::NotFound(_)));
+        assert!(matches!(err, AppError::NotFound(_)), "expected NotFound, got {err:?}");
 
         let preview = preview_invite_code(State(db.clone()), fake_session(b), Path(new_code))
             .await
