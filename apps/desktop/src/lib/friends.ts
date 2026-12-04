@@ -96,3 +96,55 @@ export async function removeFriend(friendId: string): Promise<void> {
   });
   if (!response.ok) throw new Error(await errorFrom(response, 'Failed to remove friend'));
 }
+
+export interface InviteCodePreview {
+  id: string;
+  username: string;
+  avatar_url?: string | null;
+  badge_emblem?: string | null;
+  is_site_owner?: boolean;
+  has_beta_badge?: boolean;
+}
+
+/**
+ * The caller's personal "add me" code -- a privacy-preserving alternative
+ * to username search: whoever has this code (shared as a link or QR, not
+ * looked up by guessing a username) can find and friend-request the
+ * caller, and nobody else can. Created lazily on first call.
+ */
+export async function fetchMyInviteCode(): Promise<string> {
+  const response = await apiFetch(`${apiBase()}/api/v1/friends/invite-code`, {
+    headers: getAuthHeaders(),
+  });
+  if (!response.ok) throw new Error(await errorFrom(response, 'Failed to fetch invite code'));
+  return (await response.json()).code;
+}
+
+/** Replaces the caller's invite code with a new one; the old one stops working immediately. */
+export async function regenerateMyInviteCode(): Promise<string> {
+  const response = await apiFetch(`${apiBase()}/api/v1/friends/invite-code`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+  });
+  if (!response.ok) throw new Error(await errorFrom(response, 'Failed to regenerate invite code'));
+  return (await response.json()).code;
+}
+
+/** Who an invite code belongs to, so the UI can show "Add <username>?" before redeeming it. */
+export async function previewInviteCode(code: string): Promise<InviteCodePreview> {
+  const response = await apiFetch(`${apiBase()}/api/v1/friends/invite-code/${encodeURIComponent(code)}`, {
+    headers: getAuthHeaders(),
+  });
+  if (!response.ok) throw new Error(await errorFrom(response, 'That invite code is invalid'));
+  return response.json();
+}
+
+/** Redeems an invite code: sends (or, if mutual, completes) a friend request. */
+export async function redeemInviteCode(code: string): Promise<FriendRequest | null> {
+  const response = await apiFetch(`${apiBase()}/api/v1/friends/invite-code/${encodeURIComponent(code)}`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+  });
+  if (!response.ok) throw new Error(await errorFrom(response, 'Failed to redeem invite code'));
+  return response.json();
+}

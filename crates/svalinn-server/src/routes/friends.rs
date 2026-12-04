@@ -8,15 +8,17 @@ use axum::{
     extract::{Path, State},
     Json,
 };
+use rand::Rng;
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::db::Database;
 use crate::errors::AppError;
-use crate::extractors::auth::CurrentSession;
+use crate::extractors::auth::{CurrentSession, CurrentUser};
 use crate::files::sign_opt;
-use crate::models::friend::{FriendRequestView, FriendView};
+use crate::models::friend::{FriendRequestView, FriendView, InviteCodePreview};
 use crate::models::message::BroadcastMessage;
+use crate::rate_limit::FRIEND_CODE_PER_USER;
 
 const FRIEND_REQUEST_COLUMNS: &str = r#"
     fr.id, fr.sender_id, su.username AS sender_username, su.avatar_url AS sender_avatar_url,
@@ -29,6 +31,28 @@ const FRIEND_REQUEST_JOIN: &str = r#"
     JOIN users su ON su.id = fr.sender_id
     JOIN users ru ON ru.id = fr.recipient_id
 "#;
+
+/// Same alphabet/length as `routes::invites`' server-invite codes (no
+/// 0/O/1/l/I, easy to read out and type), kept as its own copy here rather
+/// than a shared helper -- the two code spaces are unrelated and have no
+/// reason to be coupled.
+const INVITE_CODE_LENGTH: usize = 10;
+const INVITE_CODE_ALPHABET: &[u8] = b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+fn new_invite_code() -> String {
+    let mut rng = rand::thread_rng();
+    (0..INVITE_CODE_LENGTH)
+        .map(|_| INVITE_CODE_ALPHABET[rng.gen_range(0..INVITE_CODE_ALPHABET.len())] as char)
+        .collect()
+}
+
+/// Accepts a bare code or anything ending in one, like a pasted link
+/// ".../add/AbCd234xyz" -- same convention as `routes::invites::normalize_code`.
+fn normalize_invite_code(input: &str) -> Option<String> {
+    let code = input.trim().trim_end_matches('/').rsplit('/').next()?.trim();
+    (code.len() == INVITE_CODE_LENGTH && code.bytes().all(|b| INVITE_CODE_ALPHABET.contains(&b)))
+        .then(|| code.to_string())
+}
 
 async fn fetch_request(db: &Database, id: Uuid) -> Result<FriendRequestView, AppError> {
     sqlx::query_as(&format!("SELECT {FRIEND_REQUEST_COLUMNS} {FRIEND_REQUEST_JOIN} WHERE fr.id = $1"))
@@ -78,7 +102,7 @@ pub struct SendFriendRequestPayload {
 /// already both trying").
 pub async fn send_friend_request(
     State(db): State<Database>,
-    CurrentSession { user_id, session_id }: CurrentSession,
+    session: CurrentSession,
     Json(payload): Json<SendFriendRequestPayload>,
 ) -> Result<Json<Option<FriendRequestView>>, AppError> {
     let username = payload.username.trim();
@@ -93,6 +117,19 @@ pub async fn send_friend_request(
         .map_err(|e| AppError::Database(e.to_string()))?;
     let recipient_id = recipient_id.ok_or_else(|| AppError::NotFound("No user with that username".into()))?;
 
+    request_or_accept(&db, session, recipient_id).await
+}
+
+/// The common tail of "ask `recipient_id` to be friends", shared by
+/// `send_friend_request` (recipient found by username) and
+/// `redeem_invite_code` (recipient found by their personal invite code).
+/// Everything upstream of this -- resolving *which* user the caller means,
+/// and under what rate limit -- is specific to how the request arrived.
+async fn request_or_accept(
+    db: &Database,
+    CurrentSession { user_id, session_id }: CurrentSession,
+    recipient_id: Uuid,
+) -> Result<Json<Option<FriendRequestView>>, AppError> {
     if recipient_id == user_id {
         return Err(AppError::BadRequest("You can't friend yourself".into()));
     }
@@ -125,7 +162,7 @@ pub async fn send_friend_request(
             .execute(&db.pool)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
-        become_friends(&db, user_id, recipient_id).await?;
+        become_friends(db, user_id, recipient_id).await?;
         return Ok(Json(None));
     }
 
@@ -150,7 +187,7 @@ pub async fn send_friend_request(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let mut request = fetch_request(&db, request_id).await?;
+    let mut request = fetch_request(db, request_id).await?;
     sign_opt(&mut request.sender_avatar_url, user_id, session_id);
     sign_opt(&mut request.recipient_avatar_url, user_id, session_id);
 
@@ -320,6 +357,121 @@ pub async fn remove_friend(
     ));
 
     Ok(Json(()))
+}
+
+#[derive(serde::Serialize)]
+pub struct InviteCodeResponse {
+    pub code: String,
+}
+
+/// GET /api/v1/friends/invite-code — the caller's personal "add me" code,
+/// generating one the first time it's asked for. Unlike server invites,
+/// this never expires and isn't limited to a number of uses on its own --
+/// it's meant to be posted in a bio or shared as a persistent link/QR, not
+/// handed out one-time-use. `regenerate_invite_code` is how to invalidate
+/// a leaked or no-longer-wanted one.
+pub async fn get_or_create_invite_code(
+    State(db): State<Database>,
+    CurrentUser(user_id): CurrentUser,
+) -> Result<Json<InviteCodeResponse>, AppError> {
+    let existing: Option<String> = sqlx::query_scalar("SELECT friend_invite_code FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(&db.pool)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .flatten();
+    if let Some(code) = existing {
+        return Ok(Json(InviteCodeResponse { code }));
+    }
+
+    let code = assign_fresh_invite_code(&db, user_id).await?;
+    Ok(Json(InviteCodeResponse { code }))
+}
+
+/// POST /api/v1/friends/invite-code — replace the caller's code with a new
+/// one, e.g. after sharing it somewhere they regret. The old code stops
+/// working immediately (it's just overwritten, not kept around).
+pub async fn regenerate_invite_code(
+    State(db): State<Database>,
+    CurrentUser(user_id): CurrentUser,
+) -> Result<Json<InviteCodeResponse>, AppError> {
+    let code = assign_fresh_invite_code(&db, user_id).await?;
+    Ok(Json(InviteCodeResponse { code }))
+}
+
+/// Generates a code, retrying on the (very unlikely) collision -- same
+/// pattern as `routes::invites::create_invite`.
+async fn assign_fresh_invite_code(db: &Database, user_id: Uuid) -> Result<String, AppError> {
+    for _ in 0..5 {
+        let code = new_invite_code();
+        let updated = sqlx::query("UPDATE users SET friend_invite_code = $1 WHERE id = $2")
+            .bind(&code)
+            .bind(user_id)
+            .execute(&db.pool)
+            .await;
+        match updated {
+            Ok(_) => return Ok(code),
+            // Unique violation on the code -- try another one.
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("23505") => continue,
+            Err(e) => return Err(AppError::Database(e.to_string())),
+        }
+    }
+    Err(AppError::Internal("Couldn't generate a unique invite code".into()))
+}
+
+fn invalid_invite_code() -> AppError {
+    AppError::NotFound("This invite code is invalid".into())
+}
+
+/// GET /api/v1/friends/invite-code/:code — who the code belongs to, so the
+/// redeemer can see who they'd be friending before they commit to it.
+/// Doesn't require the two to already know each other's username.
+pub async fn preview_invite_code(
+    State(db): State<Database>,
+    CurrentSession { user_id, session_id }: CurrentSession,
+    Path(code): Path<String>,
+) -> Result<Json<InviteCodePreview>, AppError> {
+    db.limits.hit(&FRIEND_CODE_PER_USER, &user_id.to_string())?;
+    let code = normalize_invite_code(&code).ok_or_else(invalid_invite_code)?;
+
+    let mut preview: InviteCodePreview = sqlx::query_as(
+        r#"
+        SELECT id, username, avatar_url, badge_emblem,
+               COALESCE(site_role = 'owner', false) AS is_site_owner, has_beta_badge
+        FROM users
+        WHERE friend_invite_code = $1 AND banned_at IS NULL
+        "#,
+    )
+    .bind(&code)
+    .fetch_optional(&db.pool)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(invalid_invite_code)?;
+
+    sign_opt(&mut preview.avatar_url, user_id, session_id);
+    Ok(Json(preview))
+}
+
+/// POST /api/v1/friends/invite-code/:code — redeem it: send (or, if
+/// they'd already requested the caller, accept) a friend request to
+/// whoever the code belongs to.
+pub async fn redeem_invite_code(
+    State(db): State<Database>,
+    session: CurrentSession,
+    Path(code): Path<String>,
+) -> Result<Json<Option<FriendRequestView>>, AppError> {
+    db.limits.hit(&FRIEND_CODE_PER_USER, &session.user_id.to_string())?;
+    let code = normalize_invite_code(&code).ok_or_else(invalid_invite_code)?;
+
+    let recipient_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM users WHERE friend_invite_code = $1 AND banned_at IS NULL")
+            .bind(&code)
+            .fetch_optional(&db.pool)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+    let recipient_id = recipient_id.ok_or_else(invalid_invite_code)?;
+
+    request_or_accept(&db, session, recipient_id).await
 }
 
 #[cfg(test)]
@@ -510,5 +662,119 @@ mod tests {
 
         cleanup_test_user(&db, a).await;
         cleanup_test_user(&db, b).await;
+    }
+
+    #[tokio::test]
+    async fn invite_code_is_created_lazily_and_stable() {
+        let db = test_db().await;
+        let a = create_test_user(&db).await;
+
+        let first = get_or_create_invite_code(State(db.clone()), CurrentUser(a))
+            .await
+            .expect("first call should create a code")
+            .0
+            .code;
+        assert_eq!(first.len(), INVITE_CODE_LENGTH);
+
+        let second = get_or_create_invite_code(State(db.clone()), CurrentUser(a))
+            .await
+            .expect("second call should return the same code")
+            .0
+            .code;
+        assert_eq!(first, second, "the code should be stable across calls, not regenerated every time");
+
+        cleanup_test_user(&db, a).await;
+    }
+
+    #[tokio::test]
+    async fn regenerating_invalidates_the_old_code() {
+        let db = test_db().await;
+        let a = create_test_user(&db).await;
+        let b = create_test_user(&db).await;
+
+        let old_code =
+            get_or_create_invite_code(State(db.clone()), CurrentUser(a)).await.expect("create failed").0.code;
+        let new_code =
+            regenerate_invite_code(State(db.clone()), CurrentUser(a)).await.expect("regenerate failed").0.code;
+        assert_ne!(old_code, new_code);
+
+        let err = preview_invite_code(State(db.clone()), fake_session(b), Path(old_code))
+            .await
+            .expect_err("the old code should no longer resolve to anyone");
+        assert!(matches!(err, AppError::NotFound(_)), "expected NotFound, got {err:?}");
+
+        let preview = preview_invite_code(State(db.clone()), fake_session(b), Path(new_code))
+            .await
+            .expect("the new code should resolve")
+            .0;
+        assert_eq!(preview.id, a);
+
+        cleanup_test_user(&db, a).await;
+        cleanup_test_user(&db, b).await;
+    }
+
+    #[tokio::test]
+    async fn redeeming_a_code_sends_a_friend_request_without_knowing_a_username() {
+        let db = test_db().await;
+        let a = create_test_user(&db).await;
+        let b = create_test_user(&db).await;
+
+        let a_code = get_or_create_invite_code(State(db.clone()), CurrentUser(a)).await.expect("create failed").0.code;
+
+        let sent = redeem_invite_code(State(db.clone()), fake_session(b), Path(a_code))
+            .await
+            .expect("redeem failed")
+            .0
+            .expect("expected a new pending request, not an auto-accept");
+        assert_eq!(sent.sender_id, b);
+        assert_eq!(sent.recipient_id, a);
+
+        let _ = accept_friend_request(State(db.clone()), fake_session(a), Path(sent.id)).await.expect("accept failed");
+        let a_friends = list_friends(State(db.clone()), fake_session(a)).await.expect("list failed").0;
+        assert!(a_friends.iter().any(|f| f.id == b));
+
+        cleanup_test_user(&db, a).await;
+        cleanup_test_user(&db, b).await;
+    }
+
+    #[tokio::test]
+    async fn redeeming_a_code_for_someone_who_already_requested_you_auto_accepts() {
+        let db = test_db().await;
+        let a = create_test_user(&db).await;
+        let b = create_test_user(&db).await;
+        let a_username = username_of(&db, a).await;
+
+        // b asks a (by username) first ...
+        let _ = send_friend_request(State(db.clone()), fake_session(b), Json(SendFriendRequestPayload { username: a_username }))
+            .await
+            .expect("b's request failed");
+
+        // ... then a redeems b's invite code, which should just complete
+        // the existing mutual request rather than create a second one.
+        let b_code = get_or_create_invite_code(State(db.clone()), CurrentUser(b)).await.expect("create failed").0.code;
+        let result = redeem_invite_code(State(db.clone()), fake_session(a), Path(b_code))
+            .await
+            .expect("redeem failed")
+            .0;
+        assert!(result.is_none(), "should auto-accept b's existing request rather than create a new pending one");
+
+        let a_friends = list_friends(State(db.clone()), fake_session(a)).await.expect("list failed").0;
+        assert!(a_friends.iter().any(|f| f.id == b));
+
+        cleanup_test_user(&db, a).await;
+        cleanup_test_user(&db, b).await;
+    }
+
+    #[tokio::test]
+    async fn garbage_invite_code_is_not_found() {
+        let db = test_db().await;
+        let a = create_test_user(&db).await;
+
+        let err = preview_invite_code(State(db.clone()), fake_session(a), Path("not-a-real-code".into()))
+            .await
+            .expect_err("a malformed code should be rejected");
+        assert!(matches!(err, AppError::NotFound(_)));
+
+        cleanup_test_user(&db, a).await;
     }
 }

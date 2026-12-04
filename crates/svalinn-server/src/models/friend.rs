@@ -40,3 +40,17 @@ pub struct FriendView {
     pub has_beta_badge: bool,
     pub friends_since: DateTime<Utc>,
 }
+
+/// What `GET /api/v1/friends/invite-code/:code` shows before someone
+/// redeems it -- enough to recognize the person (same profile fields as
+/// `FriendView`, minus the friendship-specific ones) without having to
+/// know their username up front.
+#[derive(Debug, Serialize, FromRow)]
+pub struct InviteCodePreview {
+    pub id: Uuid,
+    pub username: String,
+    pub avatar_url: Option<String>,
+    pub badge_emblem: Option<String>,
+    pub is_site_owner: bool,
+    pub has_beta_badge: bool,
+}

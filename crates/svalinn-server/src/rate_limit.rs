@@ -52,6 +52,10 @@ pub const LOGIN_FAILURES_PER_ACCOUNT: Rule = Rule { name: "login-account", limit
 pub const REGISTER_PER_IP: Rule = Rule { name: "register-ip", limit: 5, window: Duration::from_secs(60 * 60) };
 /// Invite lookups and joins by one user (stops guessing codes).
 pub const INVITES_PER_USER: Rule = Rule { name: "invite-user", limit: 20, window: Duration::from_secs(10 * 60) };
+/// Friend-invite-code previews and redemptions by one user (stops guessing
+/// someone else's personal "add me" code the same way `INVITES_PER_USER`
+/// stops guessing server invite codes).
+pub const FRIEND_CODE_PER_USER: Rule = Rule { name: "friend-code-user", limit: 20, window: Duration::from_secs(10 * 60) };
 
 /// Wrong current passwords when changing email or password, per user.
 pub const REAUTH_FAILURES_PER_USER: Rule = Rule { name: "reauth-user", limit: 5, window: Duration::from_secs(15 * 60) };

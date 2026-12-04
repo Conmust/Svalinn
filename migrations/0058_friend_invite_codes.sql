@@ -1,0 +1,11 @@
+-- A personal, persistent "add me" code for each user -- an alternative to
+-- username-based friend requests that doesn't require knowing (or
+-- guessing) someone's username up front. Shared out-of-band (a link, a QR
+-- code, a bio) and redeemed by routes::friends::redeem_invite_code.
+--
+-- Deliberately a nullable column on `users`, not a separate table: it's a
+-- single rotatable value per user, generated lazily the first time someone
+-- asks for it (routes::friends::get_or_create_invite_code), not a batch of
+-- disposable codes like `server_invites`.
+-- UNIQUE already gives this an index; no separate one needed.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS friend_invite_code TEXT UNIQUE;

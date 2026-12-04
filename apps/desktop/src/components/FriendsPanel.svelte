@@ -16,8 +16,13 @@
     acceptFriendRequest,
     deleteFriendRequest,
     removeFriend,
+    fetchMyInviteCode,
+    regenerateMyInviteCode,
+    previewInviteCode,
+    redeemInviteCode,
     type Friend,
     type FriendRequest,
+    type InviteCodePreview,
   } from '../lib/friends';
   import { createConversation } from '../lib/conversations';
   import { autofocus } from '../lib/actions';
@@ -41,6 +46,93 @@
   let addBusy = false;
   let addError = '';
   let addSuccess = '';
+
+  // My own invite code (privacy-preserving alternative to username search
+  // -- share a link/code instead of being found by guessable usernames).
+  let myCode = '';
+  let myCodeLoading = true;
+  let myCodeBusy = false;
+  let myCodeError = '';
+  let myCodeCopied = false;
+
+  // Redeeming someone else's code
+  let codeInput = '';
+  let codePreview: InviteCodePreview | null = null;
+  let codePreviewError = '';
+  let codeBusy = false;
+  let codeSuccess = '';
+
+  async function loadMyCode() {
+    myCodeLoading = true;
+    myCodeError = '';
+    try {
+      myCode = await fetchMyInviteCode();
+    } catch (e: any) {
+      myCodeError = e.message || 'Failed to load your invite code';
+    } finally {
+      myCodeLoading = false;
+    }
+  }
+
+  async function handleRegenerateCode() {
+    if (!confirm('This invalidates your current invite code -- anyone who had the old one can no longer use it to add you. Continue?')) return;
+    myCodeBusy = true;
+    myCodeError = '';
+    try {
+      myCode = await regenerateMyInviteCode();
+    } catch (e: any) {
+      myCodeError = e.message || 'Failed to regenerate invite code';
+    } finally {
+      myCodeBusy = false;
+    }
+  }
+
+  async function handleCopyCode() {
+    try {
+      await navigator.clipboard.writeText(myCode);
+      myCodeCopied = true;
+      setTimeout(() => (myCodeCopied = false), 1500);
+    } catch {
+      // Clipboard access can fail silently (permissions, non-HTTPS
+      // context); the code is still shown on screen for manual copy.
+    }
+  }
+
+  async function handlePreviewCode(e: Event) {
+    e.preventDefault();
+    const code = codeInput.trim();
+    if (!code) return;
+    codeBusy = true;
+    codePreviewError = '';
+    codePreview = null;
+    codeSuccess = '';
+    try {
+      codePreview = await previewInviteCode(code);
+    } catch (e: any) {
+      codePreviewError = e.message || 'That invite code is invalid';
+    } finally {
+      codeBusy = false;
+    }
+  }
+
+  async function handleRedeemCode() {
+    if (!codePreview) return;
+    codeBusy = true;
+    codePreviewError = '';
+    try {
+      const result = await redeemInviteCode(codeInput.trim());
+      codeSuccess = result
+        ? `Friend request sent to ${codePreview.username}.`
+        : `You and ${codePreview.username} are now friends.`;
+      codeInput = '';
+      codePreview = null;
+      await loadAll();
+    } catch (e: any) {
+      codePreviewError = e.message || 'Failed to redeem invite code';
+    } finally {
+      codeBusy = false;
+    }
+  }
 
   $: onlineFriends = friends.filter(f => f.is_online);
   $: pendingCount = incoming.length + outgoing.length;
@@ -144,6 +236,7 @@
 
   onMount(() => {
     loadAll();
+    loadMyCode();
     wsClient.on('presence_updated', onPresence);
     wsClient.on('friend_request_received', onFriendsChanged);
     wsClient.on('friend_request_accepted', onFriendsChanged);
@@ -220,6 +313,61 @@
         {#if addSuccess}
           <div class="text-xs text-[#00ff00] terminal-glow mt-2">{'>'} {addSuccess}</div>
         {/if}
+
+        <div class="mt-8 pt-6 border-t border-[#00aa00]/30">
+          <h3 class="text-sm font-bold text-[#00ff00] uppercase tracking-wider mb-1 terminal-glow">Add by invite code</h3>
+          <p class="text-xs text-[#00aa00] mb-3">
+            Codes only work for whoever you share them with -- unlike a username, nobody can find you by guessing one.
+          </p>
+          <form on:submit={handlePreviewCode} class="flex gap-2">
+            <input
+              bind:value={codeInput}
+              type="text"
+              class="flex-1 bg-[#0a0e0a] border border-[#00ff00] px-3 py-2 text-[#00ff00] text-sm focus:outline-none uppercase tracking-wider"
+              placeholder="Paste an invite code"
+            />
+            <button type="submit" disabled={codeBusy || !codeInput.trim()}
+              class="px-4 py-2 border border-[#00ff00] text-[#00ff00] font-bold text-sm hover:bg-[#00ff00] hover:text-black transition-all disabled:opacity-50">
+              Look up
+            </button>
+          </form>
+          {#if codePreviewError}
+            <div class="text-xs text-red-500 terminal-glow mt-2">{'>'} {codePreviewError}</div>
+          {/if}
+          {#if codePreview}
+            <div class="flex items-center gap-2 mt-3 px-3 py-2 rounded border border-[#00ff00]/40">
+              <Avatar url={codePreview.avatar_url} label={codePreview.username} className="w-9 h-9 border-2 border-[#00ff00] font-bold text-sm terminal-glow" />
+              <div class="flex-1 min-w-0 text-sm text-[#00ff00] terminal-glow truncate">{codePreview.username}</div>
+              <button type="button" disabled={codeBusy} class="px-3 py-1 text-xs bg-[#00ff00] text-black font-bold hover:bg-[#00aa00] transition-all disabled:opacity-50" on:click={handleRedeemCode}>
+                Add
+              </button>
+            </div>
+          {/if}
+          {#if codeSuccess}
+            <div class="text-xs text-[#00ff00] terminal-glow mt-2">{'>'} {codeSuccess}</div>
+          {/if}
+        </div>
+
+        <div class="mt-8 pt-6 border-t border-[#00aa00]/30">
+          <h3 class="text-sm font-bold text-[#00ff00] uppercase tracking-wider mb-1 terminal-glow">Your invite code</h3>
+          <p class="text-xs text-[#00aa00] mb-3">Share this with someone so they can add you without knowing your username.</p>
+          {#if myCodeLoading}
+            <div class="text-xs text-[#00aa00]">Loading…</div>
+          {:else}
+            <div class="flex items-center gap-2">
+              <code class="flex-1 bg-[#0a0e0a] border border-[#00ff00] px-3 py-2 text-[#00ff00] text-sm tracking-widest terminal-glow">{myCode}</code>
+              <button type="button" class="px-3 py-2 text-xs border border-[#00ff00] text-[#00ff00] hover:bg-[#00ff00] hover:text-black transition-all" on:click={handleCopyCode}>
+                {myCodeCopied ? 'Copied!' : 'Copy'}
+              </button>
+              <button type="button" disabled={myCodeBusy} class="px-3 py-2 text-xs border border-[#00aa00] text-[#00aa00] hover:border-red-500 hover:text-red-500 transition-all disabled:opacity-50" on:click={handleRegenerateCode}>
+                Regenerate
+              </button>
+            </div>
+          {/if}
+          {#if myCodeError}
+            <div class="text-xs text-red-500 terminal-glow mt-2">{'>'} {myCodeError}</div>
+          {/if}
+        </div>
       </div>
     {:else if loading}
       <div class="flex items-center justify-center py-12">
