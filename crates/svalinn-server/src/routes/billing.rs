@@ -505,7 +505,8 @@ mod tests {
             "#,
         )
         .bind(id)
-        .bind(format!("encrypted-email-test-{id}"))
+        // username is VARCHAR(50); keep well under that with a short prefix.
+        .bind(format!("enc-email-{id}"))
         .bind(&email_encrypted)
         .execute(&db.pool)
         .await
@@ -528,7 +529,9 @@ mod tests {
             "#,
         )
         .bind(id)
-        .bind(format!("no-email-test-{id}"))
+        // username is VARCHAR(50); "no-email-test-" + a UUID is exactly 50,
+        // which works today but leaves no margin -- keep it shorter.
+        .bind(format!("no-email-{id}"))
         .execute(&db.pool)
         .await
         .expect("failed to insert test user without an email");
