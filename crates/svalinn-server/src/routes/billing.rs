@@ -39,6 +39,10 @@ impl From<BillingError> for AppError {
             }
             BillingError::BadSignature => AppError::Forbidden("Invalid webhook signature".into()),
             BillingError::Request(msg) | BillingError::Rejected(msg) => AppError::Internal(msg),
+            // Reached only if a caller doesn't specifically recover from
+            // this (see `create_checkout`, which does); treat it like any
+            // other rejected request rather than leaving it unhandled.
+            BillingError::CustomerNotFound(msg) => AppError::Internal(msg),
         }
     }
 }
@@ -140,33 +144,69 @@ pub async fn create_checkout(
 
     let customer_id = match existing_customer_id {
         Some(id) => id,
-        None => {
-            let id = stripe::create_customer(&email, user_id).await?;
-            sqlx::query("UPDATE users SET stripe_customer_id = $1 WHERE id = $2")
-                .bind(&id)
-                .bind(user_id)
-                .execute(&db.pool)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
-            id
-        }
+        None => create_and_store_customer(&db, &email, user_id).await?,
     };
 
     let app_url = public_app_url();
     let price_id = price_id_for(&payload.tier);
-    let session = stripe::create_checkout_session(
+    let success_url = format!("{app_url}/?billing=success");
+    let cancel_url = format!("{app_url}/?billing=cancel");
+
+    let session = match stripe::create_checkout_session(
         &customer_id,
         user_id,
         &payload.tier,
         unit_amount_cents,
         &currency(),
         price_id.as_deref(),
-        &format!("{app_url}/?billing=success"),
-        &format!("{app_url}/?billing=cancel"),
+        &success_url,
+        &cancel_url,
     )
-    .await?;
+    .await
+    {
+        // The stored `stripe_customer_id` points at a customer that no
+        // longer exists on this Stripe account/mode -- e.g. it was
+        // deleted in the Dashboard, or the account's keys were swapped
+        // (test <-> live, or a different Stripe account entirely) after
+        // the id was saved. Rather than leaving the user stuck forever,
+        // mint a fresh customer, overwrite the stale id, and retry once.
+        Err(BillingError::CustomerNotFound(_)) => {
+            let fresh_id = create_and_store_customer(&db, &email, user_id).await?;
+            stripe::create_checkout_session(
+                &fresh_id,
+                user_id,
+                &payload.tier,
+                unit_amount_cents,
+                &currency(),
+                price_id.as_deref(),
+                &success_url,
+                &cancel_url,
+            )
+            .await?
+        }
+        other => other?,
+    };
 
     Ok(Json(CheckoutResponse { checkout_url: session.url }))
+}
+
+/// Creates a brand-new Stripe Customer for `user_id` and persists it as
+/// `stripe_customer_id`, overwriting whatever (possibly stale) value was
+/// there before. Shared by the "no customer yet" and "stored customer id
+/// is dead" paths in `create_checkout`.
+async fn create_and_store_customer(
+    db: &Database,
+    email: &str,
+    user_id: uuid::Uuid,
+) -> Result<String, AppError> {
+    let id = stripe::create_customer(email, user_id).await?;
+    sqlx::query("UPDATE users SET stripe_customer_id = $1 WHERE id = $2")
+        .bind(&id)
+        .bind(user_id)
+        .execute(&db.pool)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(id)
 }
 
 #[derive(Serialize)]
