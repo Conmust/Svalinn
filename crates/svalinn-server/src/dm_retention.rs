@@ -226,9 +226,17 @@ mod tests {
         let expired = insert_message_at(&db, conversation, a, chrono::Duration::seconds(60)).await;
         let fresh = insert_message_at(&db, conversation, a, chrono::Duration::seconds(5)).await;
 
-        let deleted = sweep_once(&db).await.expect("sweep should succeed");
+        // Not asserting on the returned count here: `sweep_once` sweeps
+        // every conversation in the database, not just this test's own
+        // (that's the feature -- same as `retention::sweep_once` sweeps
+        // every server), and `cargo test` runs tests concurrently against
+        // one shared Postgres instance by default. Another test's own
+        // expired message can land in the same pass and inflate the total.
+        // What this test actually needs to prove -- that ITS OWN expired
+        // message is gone and its fresh one survives -- is exactly what
+        // the two assertions below check, scoped to this test's own ids.
+        sweep_once(&db).await.expect("sweep should succeed");
 
-        assert_eq!(deleted, 1, "exactly the one message past its conversation's TTL should be swept");
         assert!(!message_exists(&db, expired).await, "a message older than the timer must be deleted");
         assert!(message_exists(&db, fresh).await, "a message still within the timer must survive");
 
