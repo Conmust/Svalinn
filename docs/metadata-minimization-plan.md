@@ -94,6 +94,29 @@ items that reduce standing metadata without any architecture change:
   historical data, which is the right shape -- this is a confirmation pass, not
   expected to find a problem).
 
+**Stage B results (audited, no code changes needed -- all three came back clean):**
+- **Device fingerprints**: `routes::devices::delete_device` is a real
+  `DELETE FROM device_keys`, not a soft-deactivate flag -- confirmed by
+  reading the handler directly, not inferred. `device_prekeys` and
+  `ratchet_sessions` both `ON DELETE CASCADE` off `device_keys.id`
+  (migration 0038), so removing a device also removes its prekey pool and
+  ratchet session backups in the same statement. The one deliberate
+  exception: `message_recipients.sender_public_key` is denormalized onto
+  already-delivered ciphertext specifically so it stays decryptable after
+  the sending device is removed (see migration 0030's own comment) --
+  that's a scoped, documented trade-off for already-sent messages, not a
+  standing fingerprint, and it's now bounded by Stage A's TTL in any
+  conversation that has one set.
+- **Read receipts**: `channel_reads` is one row per `(user, channel or
+  conversation)`, upserted in place (`last_read_message_id`/`last_read_at`
+  overwritten on every read) -- never a growing history table. Nothing to
+  add a TTL to; this was already the right shape.
+- **IP addresses**: grepped the whole server crate and every migration --
+  no column, table, or log sink stores a request's IP anywhere.
+  `rate_limit.rs`'s in-memory window (via `ConnectInfo`/`X-Forwarded-For`)
+  is the only place an IP is ever held, exactly as expected, and it's
+  gone on restart.
+
 **Stage C -- capability-token delivery (the "real" sealed sender, bigger lift).**
 Replace "the server knows `user_id` sent this because the authenticated session
 says so" with a per-conversation, unlinkable capability token: reuse the
