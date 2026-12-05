@@ -408,6 +408,11 @@ async fn main() {
             "/api/v1/friends/invite-code/:code",
             get(routes::friends::preview_invite_code).post(routes::friends::redeem_invite_code),
         )
+        .route(
+            "/api/v1/friends/invite-code/:code/public",
+            get(routes::friends::preview_invite_code_public),
+        )
+        .route("/invite/:code", get(routes::friends::invite_landing_page))
 
         // --- Emoji Routes ---
         .route(

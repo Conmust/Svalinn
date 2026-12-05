@@ -6,6 +6,8 @@
 
 use axum::{
     extract::{Path, State},
+    http::header,
+    response::{Html, IntoResponse},
     Json,
 };
 use rand::Rng;
@@ -16,9 +18,9 @@ use crate::db::Database;
 use crate::errors::AppError;
 use crate::extractors::auth::{CurrentSession, CurrentUser};
 use crate::files::sign_opt;
-use crate::models::friend::{FriendRequestView, FriendView, InviteCodePreview};
+use crate::models::friend::{FriendRequestView, FriendView, InviteCodePreview, PublicInviteCodePreview};
 use crate::models::message::BroadcastMessage;
-use crate::rate_limit::FRIEND_CODE_PER_USER;
+use crate::rate_limit::{ClientIp, FRIEND_CODE_PER_USER, FRIEND_CODE_PREVIEW_PER_IP};
 
 const FRIEND_REQUEST_COLUMNS: &str = r#"
     fr.id, fr.sender_id, su.username AS sender_username, su.avatar_url AS sender_avatar_url,
@@ -452,6 +454,35 @@ pub async fn preview_invite_code(
     Ok(Json(preview))
 }
 
+/// GET /api/v1/friends/invite-code/:code/public — the same lookup as
+/// `preview_invite_code`, but reachable by anyone with no Svalinn account
+/// or session at all. This is what the public `/invite/:code` landing page
+/// calls: someone who scanned a QR code or opened a shared link off their
+/// phone has no session to send, so the normal (authenticated) preview
+/// endpoint isn't reachable for them. Kept as a separate, much thinner
+/// response (`PublicInviteCodePreview` — username only) rather than
+/// loosening `preview_invite_code` itself, so the one response shape that
+/// actually goes out to anonymous callers is deliberately minimal.
+pub async fn preview_invite_code_public(
+    State(db): State<Database>,
+    ClientIp(ip): ClientIp,
+    Path(code): Path<String>,
+) -> Result<Json<PublicInviteCodePreview>, AppError> {
+    let ip = ip.to_string();
+    db.limits.hit(&FRIEND_CODE_PREVIEW_PER_IP, &ip)?;
+    let code = normalize_invite_code(&code).ok_or_else(invalid_invite_code)?;
+
+    let preview: PublicInviteCodePreview =
+        sqlx::query_as("SELECT username FROM users WHERE friend_invite_code = $1 AND banned_at IS NULL")
+            .bind(&code)
+            .fetch_optional(&db.pool)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?
+            .ok_or_else(invalid_invite_code)?;
+
+    Ok(Json(preview))
+}
+
 /// POST /api/v1/friends/invite-code/:code — redeem it: send (or, if
 /// they'd already requested the caller, accept) a friend request to
 /// whoever the code belongs to.
@@ -473,6 +504,92 @@ pub async fn redeem_invite_code(
 
     request_or_accept(&db, session, recipient_id).await
 }
+
+/// GET /invite/:code — a static, server-rendered landing page for a shared
+/// invite link or scanned QR code, same pattern as
+/// `routes::auth::reset_password_page`: one fixed HTML string regardless
+/// of the path, with the code read client-side from `location.pathname`
+/// and never interpolated into the response, so there's no injection
+/// surface for a crafted code to land in. It exists because the invite
+/// code itself (`get_or_create_invite_code`) is meant to be shared as "a
+/// persistent link/QR, not handed out one-time-use" -- a link someone
+/// scans off a phone has no Svalinn session behind it, so it has to lead
+/// somewhere that doesn't require one. This page doesn't redeem anything
+/// by itself (that still needs the app and an account); it just confirms
+/// whose code it is and tells the person what to do with it.
+pub async fn invite_landing_page() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+            ),
+        ],
+        Html(INVITE_LANDING_PAGE_HTML),
+    )
+}
+
+const INVITE_LANDING_PAGE_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Add me on Svalinn</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { font-family: ui-monospace, monospace; background: #0a0e0a; color: #00ff00; display: flex;
+         align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+  main { width: 100%; max-width: 360px; padding: 2rem; border: 2px solid #00ff00; box-sizing: border-box;
+         text-align: center; }
+  h1 { font-size: 1.1rem; text-transform: uppercase; letter-spacing: 0.1em; margin-top: 0; }
+  #who { font-size: 0.85rem; color: #00aa00; min-height: 1.2em; }
+  #code { font-size: 1.4rem; letter-spacing: 0.15em; font-weight: bold; margin: 1.25rem 0;
+          padding: 0.75rem; border: 1px solid #00ff00; word-break: break-all; }
+  button { width: 100%; padding: 0.6rem; background: #00ff00; color: black; border: none;
+           font-weight: bold; text-transform: uppercase; letter-spacing: 0.05em; cursor: pointer; font: inherit; }
+  p { font-size: 0.75rem; color: #00aa00; line-height: 1.4; }
+  .error { color: #ff5555; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Add me on Svalinn</h1>
+  <div id="who">Looking up this code&hellip;</div>
+  <div id="code"></div>
+  <button id="copy" type="button" disabled>Copy code</button>
+  <p>Open Svalinn, go to Friends &rarr; Add by code, and paste this in. You'll need a Svalinn account first if you don't have one yet.</p>
+</main>
+<script>
+(function () {
+  var code = (location.pathname.split('/').pop() || '').trim();
+  var who = document.getElementById('who');
+  var codeEl = document.getElementById('code');
+  var copyBtn = document.getElementById('copy');
+  if (!code) {
+    who.textContent = 'This link is missing its code.';
+    who.className = 'error';
+    return;
+  }
+  codeEl.textContent = code;
+  fetch('/api/v1/friends/invite-code/' + encodeURIComponent(code) + '/public')
+    .then(function (r) { if (!r.ok) throw new Error(); return r.json(); })
+    .then(function (data) { who.textContent = data.username + ' wants to connect on Svalinn:'; })
+    .catch(function () {
+      who.textContent = 'This invite code is invalid or no longer active.';
+      who.className = 'error';
+    });
+  copyBtn.disabled = false;
+  copyBtn.addEventListener('click', function () {
+    navigator.clipboard.writeText(code).then(function () {
+      copyBtn.textContent = 'Copied!';
+      setTimeout(function () { copyBtn.textContent = 'Copy code'; }, 1500);
+    });
+  });
+})();
+</script>
+</body>
+</html>
+"#;
 
 #[cfg(test)]
 mod tests {
@@ -711,6 +828,44 @@ mod tests {
 
         cleanup_test_user(&db, a).await;
         cleanup_test_user(&db, b).await;
+    }
+
+    fn test_ip() -> ClientIp {
+        ClientIp(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)))
+    }
+
+    #[tokio::test]
+    async fn public_preview_resolves_a_code_with_no_session_at_all() {
+        let db = test_db().await;
+        let a = create_test_user(&db).await;
+        let a_username = username_of(&db, a).await;
+
+        let code = get_or_create_invite_code(State(db.clone()), CurrentUser(a)).await.expect("create failed").0.code;
+
+        let preview = preview_invite_code_public(State(db.clone()), test_ip(), Path(code))
+            .await
+            .expect("public preview should resolve a live code with no session")
+            .0;
+        assert_eq!(preview.username, a_username, "should report whoever the code belongs to");
+
+        cleanup_test_user(&db, a).await;
+    }
+
+    #[tokio::test]
+    async fn public_preview_rejects_an_invalidated_code() {
+        let db = test_db().await;
+        let a = create_test_user(&db).await;
+
+        let old_code =
+            get_or_create_invite_code(State(db.clone()), CurrentUser(a)).await.expect("create failed").0.code;
+        let _ = regenerate_invite_code(State(db.clone()), CurrentUser(a)).await.expect("regenerate failed");
+
+        let err = preview_invite_code_public(State(db.clone()), test_ip(), Path(old_code))
+            .await
+            .expect_err("a regenerated-away code should no longer resolve, even on the public endpoint");
+        assert!(matches!(err, AppError::NotFound(_)), "expected NotFound, got {err:?}");
+
+        cleanup_test_user(&db, a).await;
     }
 
     #[tokio::test]
