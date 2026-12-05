@@ -10,7 +10,8 @@
   import { onMount, createEventDispatcher } from 'svelte';
   import { getCurrentUser, logout } from '../lib/auth';
   import { fetchUserConversations, createConversation, type Conversation } from '../lib/conversations';
-  import { fetchAllUsers, fetchMyProfile, type PublicUser } from '../lib/users';
+  import { fetchMyProfile } from '../lib/users';
+  import { fetchFriends, type Friend } from '../lib/friends';
   import { selfAvatarUrl } from '../lib/selfProfile';
   import { autofocus } from '../lib/actions';
   import PatronBadge from './PatronBadge.svelte';
@@ -62,10 +63,13 @@
     dispatch('conversationSelected', conversation);
   }
 
-  // "+ New Message" picker: pick a user from everyone registered, create
-  // (or re-use) a conversation with them, then open it.
+  // "+ New Message" picker: pick a friend and create (or re-use) a
+  // conversation with them, then open it. This is deliberately scoped to
+  // friends only -- letting it list every registered user would make the
+  // friend-invite-code system (see FriendsPanel) decorative, since anyone
+  // could already DM anyone else by searching their username here.
   let showPicker = false;
-  let pickerUsers: PublicUser[] = [];
+  let pickerUsers: Friend[] = [];
   let pickerLoading = false;
   let pickerError = '';
   let pickerQuery = '';
@@ -80,9 +84,9 @@
     pickerQuery = '';
     pickerLoading = true;
     try {
-      pickerUsers = await fetchAllUsers();
+      pickerUsers = await fetchFriends();
     } catch (e: any) {
-      pickerError = e.message || 'Failed to load users';
+      pickerError = e.message || 'Failed to load friends';
     } finally {
       pickerLoading = false;
     }
@@ -93,7 +97,7 @@
     dispatch('logout');
   }
 
-  async function pickUser(user: PublicUser) {
+  async function pickUser(user: Friend) {
     pickerError = '';
     try {
       const conversation = await createConversation(user.id);
@@ -227,7 +231,7 @@
   <div class="fixed inset-0 z-[100] flex items-center justify-center bg-black/80" role="dialog" aria-modal="true" aria-labelledby="new-dm-title">
     <div class="w-[360px] max-w-[92vw] bg-black border-2 border-[#00ff00] p-6 space-y-4">
       <div class="flex items-center justify-between">
-        <h3 id="new-dm-title" class="font-bold uppercase tracking-widest text-sm text-[#00ff00] terminal-glow">{'>'} New Message</h3>
+        <h3 id="new-dm-title" class="font-bold uppercase tracking-widest text-sm text-[#00ff00] terminal-glow">{'>'} Message a Friend</h3>
         <button type="button" class="text-[#00aa00] hover:text-[#00ff00]" aria-label="Close" on:click={() => (showPicker = false)}>✕</button>
       </div>
 
@@ -235,7 +239,7 @@
         bind:value={pickerQuery}
         type="text"
         class="w-full bg-[#0a0e0a] border border-[#00ff00] px-3 py-2 text-[#00ff00] text-sm focus:outline-none"
-        placeholder="Search users..."
+        placeholder="Search friends..."
         use:autofocus
       />
 
@@ -248,8 +252,13 @@
           <div class="flex items-center justify-center py-6">
             <div class="animate-pulse border-2 border-[#00ff00] w-6 h-6"></div>
           </div>
+        {:else if pickerUsers.length === 0}
+          <div class="text-center text-[#00aa00] text-sm py-6 terminal-glow space-y-1">
+            <div>{'>'} No friends yet</div>
+            <div class="text-xs text-[#007700]">Add one from the Friends tab via invite link or QR code</div>
+          </div>
         {:else if filteredPickerUsers.length === 0}
-          <div class="text-center text-[#00aa00] text-sm py-6 terminal-glow">{'>'} No users found</div>
+          <div class="text-center text-[#00aa00] text-sm py-6 terminal-glow">{'>'} No friends match that search</div>
         {:else}
           {#each filteredPickerUsers as user}
             <button
