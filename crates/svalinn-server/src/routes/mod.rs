@@ -10,6 +10,7 @@ pub mod blind_tokens;
 pub mod calls;
 pub mod conversations;
 pub mod devices;
+pub mod dm_reports;
 pub mod health;
 pub mod members;
 pub mod moderation;

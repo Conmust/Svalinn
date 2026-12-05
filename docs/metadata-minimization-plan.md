@@ -124,12 +124,22 @@ blind-RSA pattern already proven in `blind_tokens.rs` so that joining a
 conversation issues each participant a blind-signed "I may post in conversation
 X" token, redeemed per-send instead of the session's own identity. This needs
 its own design pass before any code, specifically on:
-- **Abuse/moderation.** Today "who sent this" is how a report gets actioned.
-  Signal's answer is client-side: the recipient's client retains enough to
-  include sender info in a report it generates, so moderation happens via
-  opt-in disclosure at report time rather than server-side visibility at send
-  time. That's a real trade, not a free lunch, and needs explicit buy-in before
-  building toward it.
+- **Abuse/moderation -- done.** Today "who sent this" is how a report gets
+  actioned. Signal's answer is client-side: the recipient's client retains
+  enough to include sender info in a report it generates, so moderation
+  happens via opt-in disclosure at report time rather than server-side
+  visibility at send time. Before this piece, Svalinn had neither path --
+  no automated DM abuse detection existed, and there was no in-app report
+  flow at all, only an out-of-band complaint followed by a human looking
+  up `messages.user_id` directly in the database. `routes::dm_reports`
+  (migration `0060_dm_reports.sql`) now ships the Signal-style version: the
+  reporting client bundles the decrypted message content and the sender's
+  identity into the report itself (`dm_reports.reported_content`/
+  `reported_user_id`), reviewed through a site-owner-only queue
+  (`GET`/`PATCH /api/v1/admin/dm-reports`). This was deliberately built
+  *before* Stage C rather than assumed as a given: shipping sealed-sender
+  delivery without it first would have left DMs with zero way to action a
+  harassment report, which is worse than today, not better.
 - **Device fan-out.** The server still needs to know which *devices* to wake up
   for a conversation (that's routing, not identity) -- the design has to keep
   that working without the per-device mapping degenerating back into a full

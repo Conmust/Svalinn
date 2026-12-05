@@ -70,8 +70,9 @@ async fn fetch_conversation(db: &Database, conversation_id: Uuid, user_id: Uuid)
 }
 
 /// Fails with NotFound/Forbidden unless `user_id` is a participant of
-/// `conversation_id`.
-async fn require_participant(db: &Database, conversation_id: Uuid, user_id: Uuid) -> Result<(), AppError> {
+/// `conversation_id`. `pub(crate)` so `routes::dm_reports` can reuse the
+/// same check rather than re-querying it.
+pub(crate) async fn require_participant(db: &Database, conversation_id: Uuid, user_id: Uuid) -> Result<(), AppError> {
     let is_participant: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM conversation_participants WHERE conversation_id = $1 AND user_id = $2)",
     )

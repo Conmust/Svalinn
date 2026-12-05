@@ -378,6 +378,18 @@ async fn main() {
             "/api/v1/conversations/:conversation_id/disappearing-timer",
             put(routes::conversations::set_disappearing_timer),
         )
+        .route(
+            "/api/v1/conversations/:conversation_id/messages/:message_id/report",
+            post(routes::dm_reports::report_dm_message),
+        )
+        .route(
+            "/api/v1/admin/dm-reports",
+            get(routes::dm_reports::list_dm_reports),
+        )
+        .route(
+            "/api/v1/admin/dm-reports/:report_id",
+            patch(routes::dm_reports::resolve_dm_report),
+        )
 
         // --- Friends Routes ---
         .route(

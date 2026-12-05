@@ -203,6 +203,61 @@ export async function fetchConversationMessages(
   return response.json();
 }
 
+/** The known report categories, in the order the UI should offer them.
+ * Must match `routes::dm_reports`' `VALID_CATEGORIES` on the server --
+ * there's no discovery endpoint, this list is just kept in sync by hand,
+ * same as `DISAPPEARING_PRESETS` above. */
+export const DM_REPORT_CATEGORIES: Array<{ value: string; label: string }> = [
+  { value: 'harassment', label: 'Harassment or bullying' },
+  { value: 'threats_or_violence', label: 'Threats or violence' },
+  { value: 'child_safety', label: 'Child safety' },
+  { value: 'spam', label: 'Spam or scam' },
+  { value: 'other', label: 'Something else' },
+];
+
+export interface ReportDmMessageOptions {
+  category: string;
+  details?: string;
+  /** The decrypted message text, exactly as this client displayed it.
+   * Omit for an attachment-only message with no text. The server never
+   * sees the ciphertext or decrypts anything -- this is the one and only
+   * source for what ends up in the report, by design (see
+   * `routes::dm_reports`'s module doc comment). */
+  reportedContent?: string | null;
+}
+
+/** Reports one DM message. Throws with the server's error message (e.g.
+ * "You can't report your own message", or a rate-limit message) on
+ * failure. */
+export async function reportDmMessage(
+  conversationId: string,
+  messageId: string,
+  options: ReportDmMessageOptions
+): Promise<{ id: string; status: string }> {
+  const response = await apiFetch(
+    `${apiBase()}/api/v1/conversations/${conversationId}/messages/${messageId}/report`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+      body: JSON.stringify({
+        category: options.category,
+        details: options.details ?? null,
+        reported_content: options.reportedContent ?? null,
+      }),
+    }
+  );
+
+  if (!response.ok) {
+    throw new Error(await errorFrom(response, 'Failed to report this message'));
+  }
+  return response.json();
+}
+
+async function errorFrom(res: Response, fallback: string): Promise<string> {
+  const err = await res.json().catch(() => ({}));
+  return err.error || fallback;
+}
+
 export interface SendDirectMessageOptions {
   /** Legacy single-device path: set when `content` is base64 ciphertext
    * rather than plaintext. Ignored (and should not be set) when

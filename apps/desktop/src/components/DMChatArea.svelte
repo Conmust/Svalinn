@@ -18,6 +18,8 @@
     SendDirectMessageError,
     setDisappearingTimer,
     DISAPPEARING_PRESETS,
+    reportDmMessage,
+    DM_REPORT_CATEGORIES,
   } from '../lib/conversations';
   import {
     encryptForRecipient,
@@ -1113,6 +1115,57 @@
   // checked explicitly rather than relying on that staying true forever.
   $: canSend = !panelError && !!myPrivateKey && !!myDeviceId && participantDevices.some(d => !d.is_me);
 
+  // --- Reporting a message -----------------------------------------
+  // See routes::dm_reports' module doc comment: the report has to carry
+  // the decrypted content itself (`message.displayContent` below), since
+  // the server can never decrypt a fan-out message's ciphertext and
+  // isn't meant to -- this client already did that work to show the
+  // message on screen, so it's the only place that content exists in
+  // plaintext.
+
+  /** The message currently showing its report form, if any. Only one at a
+   * time -- opening a second closes the first via the template's `{#if}`. */
+  let reportingMessageId: string | null = null;
+  let reportCategory: string = DM_REPORT_CATEGORIES[0].value;
+  let reportDetails = '';
+  let reportSubmitting = false;
+  let reportError: string | null = null;
+  /** Message id of the most recently successful report, shown as a brief
+   * confirmation in place of the form. Cleared whenever a new report is
+   * opened. */
+  let reportSucceededFor: string | null = null;
+
+  function openReportDialog(messageId: string) {
+    reportingMessageId = messageId;
+    reportCategory = DM_REPORT_CATEGORIES[0].value;
+    reportDetails = '';
+    reportError = null;
+    reportSucceededFor = null;
+  }
+
+  function closeReportDialog() {
+    reportingMessageId = null;
+    reportError = null;
+  }
+
+  async function submitReport(message: DisplayMessage) {
+    reportSubmitting = true;
+    reportError = null;
+    try {
+      await reportDmMessage(conversationId, message.id, {
+        category: reportCategory,
+        details: reportDetails.trim() || undefined,
+        reportedContent: message.displayContent || null,
+      });
+      reportSucceededFor = message.id;
+      reportingMessageId = null;
+    } catch (e) {
+      reportError = e instanceof Error ? e.message : 'Failed to report this message';
+    } finally {
+      reportSubmitting = false;
+    }
+  }
+
   function formatTime(ts: string): string {
     return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   }
@@ -1206,7 +1259,7 @@
         {#each messages as message, i (message.id)}
           {@const prev = messages[i - 1]}
           {@const showHeader = i === 0 || prev.user_id !== message.user_id}
-          <div class="px-2 py-1 rounded hover:bg-[rgba(0,255,0,0.05)]">
+          <div class="group px-2 py-1 rounded hover:bg-[rgba(0,255,0,0.05)]">
             {#if showHeader}
               <div class="flex items-baseline gap-2">
                 <span class="font-bold text-[#00ff00] text-sm terminal-glow">{message.username}</span>
@@ -1216,8 +1269,70 @@
                 {/if}
               </div>
             {/if}
-            {#if message.displayContent}
-              <div class="text-sm text-[#00dd00] whitespace-pre-wrap break-words">{message.displayContent}</div>
+            <div class="flex items-start gap-2">
+              {#if message.displayContent}
+                <div class="flex-1 min-w-0 text-sm text-[#00dd00] whitespace-pre-wrap break-words">{message.displayContent}</div>
+              {:else}
+                <div class="flex-1 min-w-0"></div>
+              {/if}
+              {#if message.user_id === participantId}
+                <button
+                  type="button"
+                  class="flex-shrink-0 text-[10px] text-[#00aa00] opacity-0 group-hover:opacity-100 hover:text-[#ffaa00] transition-opacity"
+                  title="Report this message"
+                  aria-label="Report this message"
+                  on:click={() => (reportingMessageId === message.id ? closeReportDialog() : openReportDialog(message.id))}
+                >
+                  ⚑ Report
+                </button>
+              {/if}
+            </div>
+            {#if reportSucceededFor === message.id}
+              <div class="mt-1 text-[11px] text-[#00aa00]">{'>'} Reported. Thanks -- this has been sent for review.</div>
+            {/if}
+            {#if reportingMessageId === message.id}
+              <div class="mt-1 p-2 border border-[#00ff00] bg-[#0a0e0a] text-xs space-y-2">
+                <div class="flex items-center gap-2">
+                  <label for="report-category-{message.id}" class="text-[#00aa00]">Reason:</label>
+                  <select
+                    id="report-category-{message.id}"
+                    bind:value={reportCategory}
+                    class="bg-[#0a0e0a] border border-[#00ff00] text-[#00ff00] px-1 py-0.5"
+                  >
+                    {#each DM_REPORT_CATEGORIES as cat}
+                      <option value={cat.value}>{cat.label}</option>
+                    {/each}
+                  </select>
+                </div>
+                <textarea
+                  bind:value={reportDetails}
+                  rows="2"
+                  maxlength="2000"
+                  placeholder="Anything else the reviewer should know? (optional)"
+                  class="w-full bg-[#0a0e0a] border border-[#00ff00] text-[#00ff00] px-2 py-1 text-xs placeholder:text-[#00aa00]"
+                ></textarea>
+                {#if reportError}
+                  <div class="text-[#ffaa00]">{'>'} {reportError}</div>
+                {/if}
+                <div class="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={reportSubmitting}
+                    on:click={() => submitReport(message)}
+                    class="px-3 py-1 bg-[#00ff00] text-black font-bold hover:bg-[#00aa00] disabled:opacity-50"
+                  >
+                    {reportSubmitting ? 'Submitting...' : 'Submit report'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={reportSubmitting}
+                    on:click={closeReportDialog}
+                    class="px-3 py-1 border border-[#00ff00] text-[#00ff00] hover:bg-[rgba(0,255,0,0.1)] disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
             {/if}
             {#if message.attachment_url && message.is_encrypted && message.attachment_nonce}
               {@const att = attachmentState[message.id]}
