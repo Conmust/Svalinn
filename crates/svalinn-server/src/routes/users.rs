@@ -37,14 +37,37 @@ pub async fn get_all_users(
     State(db): State<Database>,
     CurrentSession { user_id, session_id }: CurrentSession,
 ) -> Result<Json<Vec<PublicUser>>, AppError> {
+    // `presence::broadcast_status` only ever pushes a user's live status to
+    // their friends and people who share a server with them -- it's never
+    // broadcast platform-wide. This bulk fetch has to apply the exact same
+    // rule, or it quietly undoes that scoping: anyone could otherwise watch
+    // every other account's online/offline/busy state regardless of any
+    // relationship, just by polling this endpoint. A viewer who isn't
+    // connected to a given user sees that user the same way an "invisible"
+    // user shows to everyone -- "offline" -- rather than their real status.
     let users: Vec<User> = sqlx::query_as(
         r#"
-        SELECT id, username, email, password_hash, is_online, status, created_at, patron_tier, bio, public_key, avatar_url, badge_emblem, site_role, has_beta_badge
-        FROM users
-        WHERE banned_at IS NULL
+        SELECT id, username, email, password_hash,
+               CASE WHEN is_connected THEN is_online ELSE false END AS is_online,
+               CASE WHEN is_connected THEN COALESCE(status, 'online') ELSE 'offline' END AS status,
+               created_at, patron_tier, bio, public_key, avatar_url, badge_emblem, site_role, has_beta_badge
+        FROM (
+            SELECT u.*, (
+                u.id = $1
+                OR EXISTS (SELECT 1 FROM friendships f WHERE f.user_id = $1 AND f.friend_id = u.id)
+                OR EXISTS (
+                    SELECT 1 FROM server_members sm1
+                    JOIN server_members sm2 ON sm2.server_id = sm1.server_id
+                    WHERE sm1.user_id = $1 AND sm2.user_id = u.id
+                )
+            ) AS is_connected
+            FROM users u
+            WHERE u.banned_at IS NULL
+        ) u
         ORDER BY username ASC
         "#,
     )
+    .bind(user_id)
     .fetch_all(&db.pool)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -431,15 +454,31 @@ pub async fn get_user_profile(
         _ => None,
     };
 
+    // Same scoping as get_all_users, and for the same reason: this profile
+    // lookup is reachable by raw user id, not just through a UI flow that
+    // already implies some relationship, so it needs its own check rather
+    // than relying on the caller only ever arriving here through a friend
+    // or shared-server context.
     let user: Option<UserProfile> = sqlx::query_as(
         r#"
-        SELECT u.id, u.username, u.patron_tier, u.status, u.created_at, u.avatar_url,
+        SELECT u.id, u.username, u.patron_tier,
+               CASE WHEN (
+                   u.id = $1
+                   OR EXISTS (SELECT 1 FROM friendships f WHERE f.user_id = $1 AND f.friend_id = u.id)
+                   OR EXISTS (
+                       SELECT 1 FROM server_members sm1
+                       JOIN server_members sm2 ON sm2.server_id = sm1.server_id
+                       WHERE sm1.user_id = $1 AND sm2.user_id = u.id
+                   )
+               ) THEN COALESCE(u.status, 'online') ELSE 'offline' END AS status,
+               u.created_at, u.avatar_url,
                sm.nickname, u.badge_emblem, COALESCE(u.site_role = 'owner', false) AS is_site_owner, u.has_beta_badge
         FROM users u
-        LEFT JOIN server_members sm ON sm.server_id = $2 AND sm.user_id = u.id
-        WHERE u.id = $1
+        LEFT JOIN server_members sm ON sm.server_id = $3 AND sm.user_id = u.id
+        WHERE u.id = $2
         "#,
     )
+    .bind(caller_id)
     .bind(user_id)
     .bind(server_id)
     .fetch_optional(&db.pool)
@@ -1129,6 +1168,61 @@ mod tests {
         let _ = sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&db.pool).await;
     }
 
+    /// Sets a user's `status`/`is_online` columns directly via SQL, so a
+    /// test can give a target a distinctive, non-default status to check
+    /// whether a viewer can see it.
+    async fn set_test_status(db: &Database, user_id: Uuid, status: &str, is_online: bool) {
+        sqlx::query("UPDATE users SET status = $1, is_online = $2 WHERE id = $3")
+            .bind(status)
+            .bind(is_online)
+            .bind(user_id)
+            .execute(&db.pool)
+            .await
+            .expect("failed to set test user's status");
+    }
+
+    /// Makes `a` and `b` mutual friends (both directions of `friendships`),
+    /// matching how `routes::friends` records an accepted request.
+    async fn make_test_friends(db: &Database, a: Uuid, b: Uuid) {
+        sqlx::query("INSERT INTO friendships (user_id, friend_id) VALUES ($1, $2), ($2, $1) ON CONFLICT DO NOTHING")
+            .bind(a)
+            .bind(b)
+            .execute(&db.pool)
+            .await
+            .expect("failed to insert test friendship");
+    }
+
+    /// Creates a server owned by `owner_id`, matching the pattern used in
+    /// other route tests (e.g. `routes::messages`'s `create_test_server`).
+    async fn create_test_server(db: &Database, owner_id: Uuid) -> Uuid {
+        let server_id: Uuid = sqlx::query_scalar("INSERT INTO servers (name, owner_id) VALUES ($1, $2) RETURNING id")
+            .bind(format!("Test Server {}", Uuid::new_v4()))
+            .bind(owner_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("failed to insert test server");
+        sqlx::query("INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'owner')")
+            .bind(server_id)
+            .bind(owner_id)
+            .execute(&db.pool)
+            .await
+            .expect("failed to insert owner membership");
+        server_id
+    }
+
+    async fn add_test_server_member(db: &Database, server_id: Uuid, user_id: Uuid) {
+        sqlx::query("INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'member')")
+            .bind(server_id)
+            .bind(user_id)
+            .execute(&db.pool)
+            .await
+            .expect("failed to insert test server membership");
+    }
+
+    async fn cleanup_test_server(db: &Database, server_id: Uuid) {
+        let _ = sqlx::query("DELETE FROM servers WHERE id = $1").bind(server_id).execute(&db.pool).await;
+    }
+
     #[tokio::test]
     async fn non_site_owner_is_forbidden_from_admin_patron_tier() {
         let db = test_db().await;
@@ -1642,6 +1736,107 @@ mod tests {
         assert!(me_in_list.avatar_url.as_deref().unwrap_or("").starts_with("/api/v1/files/pic.png"));
 
         cleanup_test_user(&db, user).await;
+    }
+
+    #[tokio::test]
+    async fn get_all_users_hides_presence_from_an_unconnected_viewer() {
+        let db = test_db().await;
+        let viewer = create_test_user(&db).await;
+        let stranger = create_test_user(&db).await;
+        set_test_status(&db, stranger, "online", true).await;
+
+        let all = get_all_users(State(db.clone()), CurrentSession { user_id: viewer, session_id: Uuid::new_v4() })
+            .await
+            .expect("listing users should succeed");
+        let stranger_entry = all.0.iter().find(|u| u.id == stranger).expect("stranger should still be listed");
+        assert_eq!(stranger_entry.status, "offline", "a non-friend, non-mutual-server viewer must not see real status");
+        assert!(!stranger_entry.is_online, "a non-friend, non-mutual-server viewer must not see is_online");
+
+        cleanup_test_user(&db, viewer).await;
+        cleanup_test_user(&db, stranger).await;
+    }
+
+    #[tokio::test]
+    async fn get_all_users_reveals_presence_to_a_friend() {
+        let db = test_db().await;
+        let viewer = create_test_user(&db).await;
+        let friend = create_test_user(&db).await;
+        make_test_friends(&db, viewer, friend).await;
+        set_test_status(&db, friend, "online", true).await;
+
+        let all = get_all_users(State(db.clone()), CurrentSession { user_id: viewer, session_id: Uuid::new_v4() })
+            .await
+            .expect("listing users should succeed");
+        let friend_entry = all.0.iter().find(|u| u.id == friend).expect("friend should be listed");
+        assert_eq!(friend_entry.status, "online");
+        assert!(friend_entry.is_online);
+
+        cleanup_test_user(&db, viewer).await;
+        cleanup_test_user(&db, friend).await;
+    }
+
+    #[tokio::test]
+    async fn get_all_users_reveals_presence_to_a_mutual_server_member() {
+        let db = test_db().await;
+        let viewer = create_test_user(&db).await;
+        let member = create_test_user(&db).await;
+        let server_id = create_test_server(&db, viewer).await;
+        add_test_server_member(&db, server_id, member).await;
+        set_test_status(&db, member, "busy", true).await;
+
+        let all = get_all_users(State(db.clone()), CurrentSession { user_id: viewer, session_id: Uuid::new_v4() })
+            .await
+            .expect("listing users should succeed");
+        let member_entry = all.0.iter().find(|u| u.id == member).expect("mutual server member should be listed");
+        assert_eq!(member_entry.status, "busy");
+        assert!(member_entry.is_online);
+
+        cleanup_test_server(&db, server_id).await;
+        cleanup_test_user(&db, viewer).await;
+        cleanup_test_user(&db, member).await;
+    }
+
+    #[tokio::test]
+    async fn get_user_profile_hides_status_from_an_unconnected_viewer() {
+        let db = test_db().await;
+        let viewer = create_test_user(&db).await;
+        let stranger = create_test_user(&db).await;
+        set_test_status(&db, stranger, "online", true).await;
+
+        let profile = get_user_profile(
+            State(db.clone()),
+            CurrentSession { user_id: viewer, session_id: Uuid::new_v4() },
+            Path(stranger),
+            axum::extract::Query(UserProfileQuery { server_id: None }),
+        )
+        .await
+        .expect("fetching an existing user's profile should succeed");
+        assert_eq!(profile.0.status, "offline", "a non-friend, non-mutual-server viewer must not see real status");
+
+        cleanup_test_user(&db, viewer).await;
+        cleanup_test_user(&db, stranger).await;
+    }
+
+    #[tokio::test]
+    async fn get_user_profile_reveals_status_to_a_friend() {
+        let db = test_db().await;
+        let viewer = create_test_user(&db).await;
+        let friend = create_test_user(&db).await;
+        make_test_friends(&db, viewer, friend).await;
+        set_test_status(&db, friend, "online", true).await;
+
+        let profile = get_user_profile(
+            State(db.clone()),
+            CurrentSession { user_id: viewer, session_id: Uuid::new_v4() },
+            Path(friend),
+            axum::extract::Query(UserProfileQuery { server_id: None }),
+        )
+        .await
+        .expect("fetching an existing user's profile should succeed");
+        assert_eq!(profile.0.status, "online");
+
+        cleanup_test_user(&db, viewer).await;
+        cleanup_test_user(&db, friend).await;
     }
 
     /// Sets a test user's `patron_tier` directly via SQL, bypassing

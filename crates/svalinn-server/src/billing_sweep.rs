@@ -72,6 +72,11 @@ mod tests {
     use crate::db::Database;
 
     async fn test_db() -> Database {
+        // Unlike other modules' test_db(), this one didn't load .env itself --
+        // it only worked because some other test happened to call
+        // dotenvy::dotenv() first within the same process, which is a race
+        // depending on test scheduling/order, not something to rely on.
+        dotenvy::dotenv().ok();
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for tests");
         Database::new(&url).await.expect("failed to connect to test database")
     }
