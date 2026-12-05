@@ -215,6 +215,19 @@ export const DM_REPORT_CATEGORIES: Array<{ value: string; label: string }> = [
   { value: 'other', label: 'Something else' },
 ];
 
+/** One message of surrounding context attached to a report, relative to
+ * the report rather than an absolute identity -- 'reporter' or
+ * 'reported', matching `routes::dm_reports::ContextMessageInput::from` on
+ * the server, which validates it against exactly those two values. */
+export interface ReportContextMessage {
+  from: 'reporter' | 'reported';
+  content: string;
+  /** This client's own timestamp formatting -- display-only, never parsed
+   * server-side, so it's fine to pass through whatever `created_at` the
+   * message already carries. */
+  sentAt?: string | null;
+}
+
 export interface ReportDmMessageOptions {
   category: string;
   details?: string;
@@ -224,6 +237,14 @@ export interface ReportDmMessageOptions {
    * source for what ends up in the report, by design (see
    * `routes::dm_reports`'s module doc comment). */
   reportedContent?: string | null;
+  /** Up to the server's `MAX_CONTEXT_MESSAGES` messages immediately
+   * preceding the reported one, oldest first -- protects the reported
+   * user from a report that's technically accurate about one line but
+   * misleading without what came before it. The server keeps only the
+   * entries closest to the reported message if more than its limit are
+   * sent, so it's fine to just pass everything available up to a
+   * reasonable count rather than getting the trim exactly right here. */
+  contextMessages?: ReportContextMessage[];
 }
 
 /** Reports one DM message. Throws with the server's error message (e.g.
@@ -243,6 +264,13 @@ export async function reportDmMessage(
         category: options.category,
         details: options.details ?? null,
         reported_content: options.reportedContent ?? null,
+        context_messages: options.contextMessages?.length
+          ? options.contextMessages.map(m => ({
+              from: m.from,
+              content: m.content,
+              sent_at: m.sentAt ?? null,
+            }))
+          : null,
       }),
     }
   );

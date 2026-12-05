@@ -20,6 +20,7 @@
     DISAPPEARING_PRESETS,
     reportDmMessage,
     DM_REPORT_CATEGORIES,
+    type ReportContextMessage,
   } from '../lib/conversations';
   import {
     encryptForRecipient,
@@ -1123,6 +1124,28 @@
   // message on screen, so it's the only place that content exists in
   // plaintext.
 
+  /** How many messages of conversation history immediately before the
+   * reported one get attached as context -- protects the reported user
+   * from a report that quotes one line with nothing around it. Matches
+   * the server's own `MAX_CONTEXT_MESSAGES`; sending more than that is
+   * harmless (the server just keeps the ones closest to the reported
+   * message) but there's no reason to build a bigger array than the
+   * server will use. */
+  const CONTEXT_MESSAGE_COUNT = 10;
+
+  /** True for any of the placeholder strings `toDisplayMessage` uses in
+   * place of real content -- never something worth submitting in a
+   * report, whether it's the reported message itself or surrounding
+   * context, since it isn't what was actually said. */
+  function isPlaceholderContent(content: string): boolean {
+    return (
+      content === DECRYPT_FAILED_PLACEHOLDER ||
+      content === SENT_BEFORE_DEVICE_ADDED_PLACEHOLDER ||
+      content === UNEXPECTED_MESSAGE_ERROR_PLACEHOLDER ||
+      content === RATCHET_DECRYPTING_PLACEHOLDER
+    );
+  }
+
   /** The message currently showing its report form, if any. Only one at a
    * time -- opening a second closes the first via the template's `{#if}`. */
   let reportingMessageId: string | null = null;
@@ -1152,10 +1175,36 @@
     reportSubmitting = true;
     reportError = null;
     try {
+      // The handful of messages right before the reported one, oldest
+      // first, same participant-list `messages` already in memory for
+      // this conversation -- no extra fetch needed. Placeholders (an
+      // undecrypted or not-yet-decrypted message) are skipped rather than
+      // sent as if they were real content: they'd just be noise, or
+      // worse, misleading, in a reviewer's reading of the context.
+      const index = messages.findIndex(m => m.id === message.id);
+      const contextMessages: ReportContextMessage[] =
+        index === -1
+          ? []
+          : messages
+              .slice(0, index)
+              .filter(m => typeof m.displayContent === 'string' && !isPlaceholderContent(m.displayContent))
+              .slice(-CONTEXT_MESSAGE_COUNT)
+              .map(m => ({
+                from: m.user_id === participantId ? 'reported' : 'reporter',
+                content: m.displayContent,
+                sentAt: m.created_at,
+              }));
+
+      const reportedContent =
+        typeof message.displayContent === 'string' && !isPlaceholderContent(message.displayContent)
+          ? message.displayContent
+          : null;
+
       await reportDmMessage(conversationId, message.id, {
         category: reportCategory,
         details: reportDetails.trim() || undefined,
-        reportedContent: message.displayContent || null,
+        reportedContent,
+        contextMessages,
       });
       reportSucceededFor = message.id;
       reportingMessageId = null;

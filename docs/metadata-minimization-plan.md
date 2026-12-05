@@ -139,7 +139,13 @@ its own design pass before any code, specifically on:
   (`GET`/`PATCH /api/v1/admin/dm-reports`). This was deliberately built
   *before* Stage C rather than assumed as a given: shipping sealed-sender
   delivery without it first would have left DMs with zero way to action a
-  harassment report, which is worse than today, not better.
+  harassment report, which is worse than today, not better. A report can
+  also carry up to 10 messages of surrounding conversation immediately
+  before the reported one (`dm_reports.context_messages`, migration
+  `0061_dm_report_context.sql`), so a reviewer isn't judging one line
+  quoted with nothing around it -- same client-trusted-content model as
+  `reported_content`, same reason it has to be the client's job and not
+  the server's.
 - **Device fan-out.** The server still needs to know which *devices* to wake up
   for a conversation (that's routing, not identity) -- the design has to keep
   that working without the per-device mapping degenerating back into a full

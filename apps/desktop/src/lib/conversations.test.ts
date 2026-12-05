@@ -19,6 +19,7 @@ vi.mock('./api', () => ({
 
 import { apiFetch } from './api';
 import { reportDmMessage, DM_REPORT_CATEGORIES } from './conversations';
+import type { ReportContextMessage } from './conversations';
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -47,10 +48,11 @@ describe('reportDmMessage', () => {
       category: 'harassment',
       details: 'kept messaging after I asked them to stop',
       reported_content: 'hey there',
+      context_messages: null,
     });
   });
 
-  it('sends null for omitted details and reported content, never undefined', async () => {
+  it('sends null for omitted details, reported content, and context messages, never undefined', async () => {
     vi.mocked(apiFetch).mockResolvedValue(jsonResponse(200, { id: 'report-2', status: 'open' }));
 
     await reportDmMessage('conv-1', 'msg-2', { category: 'spam' });
@@ -60,7 +62,43 @@ describe('reportDmMessage', () => {
       category: 'spam',
       details: null,
       reported_content: null,
+      context_messages: null,
     });
+  });
+
+  it('sends context messages mapped to the server field names, in the order given', async () => {
+    vi.mocked(apiFetch).mockResolvedValue(jsonResponse(200, { id: 'report-5', status: 'open' }));
+
+    const contextMessages: ReportContextMessage[] = [
+      { from: 'reporter', content: 'can we talk about yesterday?', sentAt: '2026-12-01T10:00:00Z' },
+      { from: 'reported', content: 'no, leave me alone' },
+    ];
+
+    await reportDmMessage('conv-1', 'msg-5', {
+      category: 'harassment',
+      reportedContent: "you're pathetic",
+      contextMessages,
+    });
+
+    const [, init] = vi.mocked(apiFetch).mock.calls[0];
+    expect(JSON.parse(init?.body as string)).toEqual({
+      category: 'harassment',
+      details: null,
+      reported_content: "you're pathetic",
+      context_messages: [
+        { from: 'reporter', content: 'can we talk about yesterday?', sent_at: '2026-12-01T10:00:00Z' },
+        { from: 'reported', content: 'no, leave me alone', sent_at: null },
+      ],
+    });
+  });
+
+  it('sends null, not an empty array, when there are no context messages to attach', async () => {
+    vi.mocked(apiFetch).mockResolvedValue(jsonResponse(200, { id: 'report-6', status: 'open' }));
+
+    await reportDmMessage('conv-1', 'msg-6', { category: 'spam', contextMessages: [] });
+
+    const [, init] = vi.mocked(apiFetch).mock.calls[0];
+    expect(JSON.parse(init?.body as string).context_messages).toBeNull();
   });
 
   it('throws with the server-provided error message on a non-OK response', async () => {

@@ -61,6 +61,48 @@ const MAX_DETAILS_LEN: usize = 2000;
 /// message it's about.
 const MAX_REPORTED_CONTENT_LEN: usize = 8000;
 
+/// How many messages of surrounding conversation a report can carry,
+/// besides the reported message itself. Bounds a malicious or buggy client
+/// from attaching an unbounded amount of someone else's message history to
+/// a single report row; ten is enough to tell "this was out of context"
+/// from "this was the start of a harassment pattern" without turning a
+/// report into a full conversation export.
+const MAX_CONTEXT_MESSAGES: usize = 10;
+/// Per-message cap within `context_messages` -- smaller than
+/// `MAX_REPORTED_CONTENT_LEN` on purpose. Context messages are there to
+/// orient a reviewer, not to carry the full weight of the report; the
+/// reported message itself is still the one guaranteed to come through
+/// uncut.
+const MAX_CONTEXT_MESSAGE_LEN: usize = 2000;
+
+fn validate_context_from(from: &str) -> Result<(), AppError> {
+    if from == "reporter" || from == "reported" {
+        Ok(())
+    } else {
+        Err(AppError::BadRequest(
+            "context_messages[].from must be 'reporter' or 'reported'".into(),
+        ))
+    }
+}
+
+/// One message of surrounding context, as the reporting client's UI showed
+/// it -- same trust model as `reported_content`: the server can't decrypt
+/// a fan-out message, so this is the client's word for what it displayed,
+/// not something re-derived from `messages` server-side. `from` is
+/// relative to the report, not an absolute identity -- "reporter" or
+/// "reported", not a user id -- since the server already knows both
+/// parties from `reporter_id`/`reported_user_id` and doesn't need a second,
+/// independently-trustable source for who's who.
+#[derive(Deserialize, Serialize)]
+pub struct ContextMessageInput {
+    pub from: String,
+    pub content: String,
+    /// ISO-ish timestamp as the client's own clock/formatting has it.
+    /// Display-only -- never parsed or used for ordering server-side, so a
+    /// malformed value can't fail the whole report.
+    pub sent_at: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub struct ReportDmMessageRequest {
     pub category: String,
@@ -71,6 +113,13 @@ pub struct ReportDmMessageRequest {
     /// per-device ciphertext) and deliberately never tries to -- this is
     /// the one and only source for what's actually in the report.
     pub reported_content: Option<String>,
+    /// Up to `MAX_CONTEXT_MESSAGES` messages immediately preceding the
+    /// reported one, oldest first, as this client displayed them --
+    /// protects the reported user from a report that's technically
+    /// accurate about one line but misleading without what came before it.
+    /// `None`/absent from an older client or when there's no prior history
+    /// to attach; a report is still valid without it.
+    pub context_messages: Option<Vec<ContextMessageInput>>,
 }
 
 #[derive(Serialize)]
@@ -112,6 +161,9 @@ pub async fn report_dm_message(
 ) -> Result<Json<DmReportResult>, AppError> {
     require_participant(&db, conversation_id, user_id).await?;
     validate_category(&payload.category)?;
+    for entry in payload.context_messages.iter().flatten() {
+        validate_context_from(&entry.from)?;
+    }
     db.limits.hit(&DM_REPORT_PER_USER, &user_id.to_string())?;
 
     let author_id: Uuid = sqlx::query_scalar(
@@ -135,11 +187,29 @@ pub async fn report_dm_message(
         .map(|c| clamp(c, MAX_REPORTED_CONTENT_LEN))
         .filter(|c| !c.is_empty());
 
+    // Keep the entries closest to the reported message, not the earliest
+    // ones -- if a client (mistakenly or not) sends more than the limit,
+    // the context right before the reported message is what a reviewer
+    // actually needs; anything further back is the least useful to keep.
+    let context_messages: Option<serde_json::Value> = payload.context_messages.map(|entries| {
+        let trimmed: Vec<ContextMessageInput> = entries
+            .into_iter()
+            .map(|e| ContextMessageInput {
+                from: e.from,
+                content: clamp(&e.content, MAX_CONTEXT_MESSAGE_LEN),
+                sent_at: e.sent_at,
+            })
+            .filter(|e| !e.content.is_empty())
+            .collect();
+        let start = trimmed.len().saturating_sub(MAX_CONTEXT_MESSAGES);
+        serde_json::to_value(&trimmed[start..]).unwrap_or(serde_json::Value::Null)
+    });
+
     let report_id: Uuid = sqlx::query_scalar(
         r#"
         INSERT INTO dm_reports
-            (conversation_id, message_id, reporter_id, reported_user_id, category, details, reported_content)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+            (conversation_id, message_id, reporter_id, reported_user_id, category, details, reported_content, context_messages)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         RETURNING id
         "#,
     )
@@ -150,6 +220,7 @@ pub async fn report_dm_message(
     .bind(&payload.category)
     .bind(details)
     .bind(reported_content)
+    .bind(context_messages)
     .fetch_one(&db.pool)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -187,6 +258,7 @@ pub struct DmReportEntry {
     pub category: String,
     pub details: Option<String>,
     pub reported_content: Option<String>,
+    pub context_messages: Option<serde_json::Value>,
     pub status: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
@@ -204,7 +276,7 @@ const DM_REPORT_COLUMNS: &str = r#"
     r.id, r.conversation_id, r.message_id,
     r.reporter_id, reporter.username AS reporter_username,
     r.reported_user_id, reported.username AS reported_username,
-    r.category, r.details, r.reported_content, r.status, r.created_at
+    r.category, r.details, r.reported_content, r.context_messages, r.status, r.created_at
 "#;
 
 /// GET /api/v1/admin/dm-reports?status=open&before=<id>&limit=50
@@ -448,6 +520,7 @@ mod tests {
                 category: CATEGORY_HARASSMENT.to_string(),
                 details: Some("kept messaging after I asked them to stop".to_string()),
                 reported_content: Some("hey there".to_string()),
+                context_messages: None,
             }),
         )
         .await
@@ -470,6 +543,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stores_and_returns_context_messages() {
+        let db = test_db().await;
+        let sender = create_test_user(&db).await;
+        let recipient = create_test_user(&db).await;
+        let owner = create_test_site_owner(&db).await;
+        let conversation_id = create_test_conversation(&db, sender, recipient).await;
+        let message_id = create_test_message(&db, conversation_id, sender, "you're pathetic").await;
+
+        let report = report_dm_message(
+            State(db.clone()),
+            CurrentUser(recipient),
+            Path((conversation_id, message_id)),
+            Json(ReportDmMessageRequest {
+                category: CATEGORY_HARASSMENT.to_string(),
+                details: None,
+                reported_content: Some("you're pathetic".to_string()),
+                context_messages: Some(vec![
+                    ContextMessageInput { from: "reporter".to_string(), content: "can we talk about yesterday?".to_string(), sent_at: Some("2026-12-01T10:00:00Z".to_string()) },
+                    ContextMessageInput { from: "reported".to_string(), content: "no, leave me alone".to_string(), sent_at: Some("2026-12-01T10:01:00Z".to_string()) },
+                ]),
+            }),
+        )
+        .await
+        .expect("reporting should succeed");
+
+        // The review queue is what a site owner actually reads -- so this
+        // asserts through list_dm_reports, not a raw column read, to catch
+        // a regression in DM_REPORT_COLUMNS too.
+        let open_reports = list_dm_reports(
+            State(db.clone()),
+            CurrentUser(owner),
+            Query(ListDmReportsQuery { status: None, before: None, limit: None }),
+        )
+        .await
+        .expect("site owner should be able to list open reports");
+        let entry = open_reports.iter().find(|r| r.id == report.id).expect("the new report should appear in the open queue");
+
+        let context = entry.context_messages.as_ref().expect("context_messages should be present");
+        let context: Vec<ContextMessageInput> =
+            serde_json::from_value(context.clone()).expect("context_messages should round-trip through JSON");
+        assert_eq!(context.len(), 2);
+        assert_eq!(context[0].from, "reporter");
+        assert_eq!(context[0].content, "can we talk about yesterday?");
+        assert_eq!(context[1].from, "reported");
+        assert_eq!(context[1].content, "no, leave me alone");
+
+        cleanup(&db, conversation_id, &[sender, recipient, owner]).await;
+    }
+
+    #[tokio::test]
+    async fn rejects_an_unknown_context_from_value() {
+        let db = test_db().await;
+        let sender = create_test_user(&db).await;
+        let recipient = create_test_user(&db).await;
+        let conversation_id = create_test_conversation(&db, sender, recipient).await;
+        let message_id = create_test_message(&db, conversation_id, sender, "hey there").await;
+
+        let result = report_dm_message(
+            State(db.clone()),
+            CurrentUser(recipient),
+            Path((conversation_id, message_id)),
+            Json(ReportDmMessageRequest {
+                category: CATEGORY_OTHER.to_string(),
+                details: None,
+                reported_content: None,
+                context_messages: Some(vec![ContextMessageInput {
+                    from: "bystander".to_string(),
+                    content: "shouldn't matter, this is rejected before it's stored".to_string(),
+                    sent_at: None,
+                }]),
+            }),
+        )
+        .await;
+        assert!(matches!(result, Err(AppError::BadRequest(_))), "an unrecognized context 'from' value should be rejected");
+
+        cleanup(&db, conversation_id, &[sender, recipient]).await;
+    }
+
+    #[tokio::test]
+    async fn keeps_only_the_messages_closest_to_the_reported_one_when_over_the_limit() {
+        let db = test_db().await;
+        let sender = create_test_user(&db).await;
+        let recipient = create_test_user(&db).await;
+        let owner = create_test_site_owner(&db).await;
+        let conversation_id = create_test_conversation(&db, sender, recipient).await;
+        let message_id = create_test_message(&db, conversation_id, sender, "hey there").await;
+
+        // One more than MAX_CONTEXT_MESSAGES, numbered in order sent -- the
+        // oldest ("msg 0") should be the one dropped, since it's the
+        // furthest from the reported message.
+        let context_messages: Vec<ContextMessageInput> = (0..=MAX_CONTEXT_MESSAGES)
+            .map(|i| ContextMessageInput { from: "reporter".to_string(), content: format!("msg {i}"), sent_at: None })
+            .collect();
+
+        let report = report_dm_message(
+            State(db.clone()),
+            CurrentUser(recipient),
+            Path((conversation_id, message_id)),
+            Json(ReportDmMessageRequest {
+                category: CATEGORY_OTHER.to_string(),
+                details: None,
+                reported_content: None,
+                context_messages: Some(context_messages),
+            }),
+        )
+        .await
+        .expect("reporting should succeed");
+
+        let open_reports = list_dm_reports(
+            State(db.clone()),
+            CurrentUser(owner),
+            Query(ListDmReportsQuery { status: None, before: None, limit: None }),
+        )
+        .await
+        .expect("site owner should be able to list open reports");
+        let entry = open_reports.iter().find(|r| r.id == report.id).expect("the new report should appear in the open queue");
+        let context: Vec<ContextMessageInput> =
+            serde_json::from_value(entry.context_messages.clone().expect("context_messages should be present"))
+                .expect("context_messages should round-trip through JSON");
+
+        assert_eq!(context.len(), MAX_CONTEXT_MESSAGES, "should be truncated to the limit, not stored in full");
+        assert_eq!(context.first().unwrap().content, "msg 1", "the oldest/furthest message should be the one dropped");
+        assert_eq!(context.last().unwrap().content, format!("msg {MAX_CONTEXT_MESSAGES}"), "the message closest to the reported one should be kept");
+
+        cleanup(&db, conversation_id, &[sender, recipient, owner]).await;
+    }
+
+    #[tokio::test]
     async fn rejects_reporting_your_own_message() {
         let db = test_db().await;
         let sender = create_test_user(&db).await;
@@ -485,6 +686,7 @@ mod tests {
                 category: CATEGORY_OTHER.to_string(),
                 details: None,
                 reported_content: Some("hey there".to_string()),
+                context_messages: None,
             }),
         )
         .await;
@@ -510,6 +712,7 @@ mod tests {
                 category: CATEGORY_SPAM.to_string(),
                 details: None,
                 reported_content: None,
+                context_messages: None,
             }),
         )
         .await;
@@ -534,6 +737,7 @@ mod tests {
                 category: "not_a_real_category".to_string(),
                 details: None,
                 reported_content: None,
+                context_messages: None,
             }),
         )
         .await;
@@ -554,7 +758,7 @@ mod tests {
             State(db.clone()),
             CurrentUser(recipient),
             Path((conversation_id, message_id)),
-            Json(ReportDmMessageRequest { category: CATEGORY_SPAM.to_string(), details: None, reported_content: None }),
+            Json(ReportDmMessageRequest { category: CATEGORY_SPAM.to_string(), details: None, reported_content: None, context_messages: None }),
         )
         .await
         .expect("reporting should succeed");
@@ -596,6 +800,7 @@ mod tests {
                 category: CATEGORY_THREATS_OR_VIOLENCE.to_string(),
                 details: None,
                 reported_content: Some("hey there".to_string()),
+                context_messages: None,
             }),
         )
         .await
@@ -645,7 +850,7 @@ mod tests {
             State(db.clone()),
             CurrentUser(recipient),
             Path((conversation_id, message_id)),
-            Json(ReportDmMessageRequest { category: CATEGORY_OTHER.to_string(), details: None, reported_content: None }),
+            Json(ReportDmMessageRequest { category: CATEGORY_OTHER.to_string(), details: None, reported_content: None, context_messages: None }),
         )
         .await
         .expect("reporting should succeed");
