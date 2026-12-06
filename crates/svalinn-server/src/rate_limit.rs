@@ -128,6 +128,12 @@ pub const TOTP_LOGIN_PER_PENDING_TOKEN: Rule =
 pub const PREKEY_BUNDLE_FETCH_PER_TARGET_DEVICE: Rule =
     Rule { name: "prekey-bundle-target", limit: 30, window: Duration::from_secs(10 * 60) };
 
+/// DM message reports filed by one user (`routes::dm_reports::report_dm_message`).
+/// Loose enough that someone going through a genuinely bad conversation can
+/// report several messages without hitting a wall, tight enough that it
+/// isn't a free way to flood the review queue against one target.
+pub const DM_REPORT_PER_USER: Rule = Rule { name: "dm-report-user", limit: 15, window: Duration::from_secs(60 * 60) };
+
 /// Drop idle keys once the table holds this many.
 const PRUNE_AT: usize = 10_000;
 
