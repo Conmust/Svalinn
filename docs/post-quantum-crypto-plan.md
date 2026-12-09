@@ -87,7 +87,12 @@ HKDF, alongside `dh1`-`dh4`.
   reference implementation, but adds a second build toolchain this project
   doesn't otherwise need). Given the desktop client already ships a
   libsodium WASM blob without issue, either is viable; `@noble/post-quantum`
-  is the lower-friction starting point.
+  is the lower-friction starting point. **Decided, after Stage A's spike
+  (see below): `@noble/post-quantum`.** It built and ran with no changes
+  to this project's Vite/Tauri toolchain, `tsc --noEmit` and `svelte-check`
+  both stayed clean, and the measured ML-KEM-768 cost (next bullet) left
+  no reason to pay for a second (WASM) build pipeline just to use `liboqs`
+  instead.
 - **Key/ciphertext size.** ML-KEM-768 (NIST's recommended default
   security level) has a 1184-byte public key and a 1088-byte ciphertext,
   versus X25519's 32 bytes each. `PrekeyBundle`/`InitialHandshakeFields`
@@ -106,17 +111,40 @@ HKDF, alongside `dh1`-`dh4`.
 - **Performance.** ML-KEM encapsulation/decapsulation is fast (sub-
   millisecond even in pure JS) -- X3DH only runs once per new conversation
   bootstrap, not per message, so this isn't a hot-path concern the way it
-  would be for, say, per-message signing.
+  would be for, say, per-message signing. **Measured, via `pqc.test.ts`'s
+  benchmark in this repo (not estimated):** on this build, `@noble/
+  post-quantum`'s ML-KEM-768 ran keygen at ~0.4ms/op, encapsulate at
+  ~0.5ms/op and decapsulate at ~0.6ms/op (200-iteration average, Node 22,
+  this container's CPU -- real device numbers, especially on mobile, will
+  differ, but the order of magnitude is the relevant finding). That's
+  roughly 2,000-3,000x cheaper per operation than the ~1.3s-per-write cost
+  the storage-fix work measured for an IOTA Stronghold snapshot commit, so
+  unlike that migration, there's no argument here for deferring any part
+  of the ML-KEM work to a later stage on performance grounds alone --
+  Stage B's hybrid handshake can run this on every new session without a
+  perceptible delay, mobile included.
+- **Bundle size.** The modules `ml-kem.js` actually pulls in from
+  `@noble/post-quantum` (`ml-kem.js` + its `_crystals.js`/`utils.js`
+  dependencies; the package's ML-DSA/SLH-DSA/Falcon/hybrid/webcrypto
+  modules are separate entry points and are not imported) total ~59 KB
+  minified, ~19.5 KB gzipped. Small enough not to be a meaningful factor
+  in a Tauri desktop/mobile bundle.
 
 ## Staged plan
 
-**Stage A -- library spike + wire format.** Pick a library (`@noble/
-post-quantum` unless a concrete reason emerges to prefer `liboqs`), add
-an ML-KEM keypair alongside the existing X25519/Ed25519 ones in
-`ensureSigningIdentity`/`ensureSignedPrekey`'s lifecycle (generated,
-published, rotated the same way), and extend `PrekeyBundle`/
-`InitialHandshakeFields` with optional ML-KEM fields. Ships nothing
-user-visible yet -- this is the plumbing.
+**Stage A -- library spike + wire format. Done; see `apps/desktop/src/
+lib/pqc.ts` and `pqc.test.ts`.** Confirmed `@noble/post-quantum` works
+in this build with no toolchain changes, measured real keygen/
+encapsulate/decapsulate costs (see "what this costs" above), and
+sketched the wire-format additions (`HybridPrekeyMaterial`,
+`HybridHandshakeMaterial` in `pqc.ts`) that Stage B will need to add to
+`PrekeyBundle`/`InitialHandshakeFields`. Deliberately stopped there:
+`pqc.ts` is a standalone wrapper, not yet called from
+`ensureSigningIdentity`/`ensureSignedPrekey`'s lifecycle, `devices.ts`'s
+actual `PrekeyBundle`/`PrekeyUpload` types, or `ratchet.ts`'s handshake
+code -- no server-side `device_prekeys` schema change, no wire format
+actually shipped. Ships nothing user-visible -- Stage B is where this
+plumbing gets connected to the real handshake.
 
 **Stage B -- hybrid X3DH.** Wire the ML-KEM encapsulation/decapsulation
 into `bootstrapSessionAsInitiator`/`establishSessionAsResponder` as a
@@ -151,13 +179,19 @@ time pressure.
   the path being phased out in favor of the Double Ratchet everywhere, so
   a PQC upgrade there would be effort spent on a path this codebase is
   already moving away from.
-- **Library choice** (`@noble/post-quantum` vs. a `liboqs` WASM binding)
-  should get its own short spike before Stage A locks it in -- this
-  document's recommendation is a starting point, not a final call.
+- ~~**Library choice** (`@noble/post-quantum` vs. a `liboqs` WASM
+  binding) should get its own short spike before Stage A locks it
+  in~~ -- resolved by Stage A's spike; see "what this costs" above.
 
 ## Recommended next step
 
-Stage A: pick the library, add ML-KEM keypair generation/rotation
-alongside the existing signed-prekey lifecycle, and extend the wire
-format with optional fields -- as its own scoped PR, shipping no
-behavior change yet.
+Stage B: wire `pqc.ts`'s keygen into `ensureSigningIdentity`/
+`ensureSignedPrekey`'s existing lifecycle (generated, published,
+rotated alongside the X25519/Ed25519 keys), add the optional ML-KEM
+fields sketched in `HybridPrekeyMaterial`/`HybridHandshakeMaterial` to
+`PrekeyBundle`/`InitialHandshakeFields` (and the `device_prekeys`
+table), and make `deriveX3DHSharedKey` take the ML-KEM shared secret as
+a fifth, additive input -- gated on both sides' bundle actually
+carrying an ML-KEM key, so an un-upgraded peer falls back to today's
+4-DH construction with no flag day. This is the user-visible migration;
+Stage A's spike found nothing that should slow it down.

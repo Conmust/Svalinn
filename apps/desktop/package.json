@@ -33,6 +33,7 @@
   },
   "dependencies": {
     "@cloudflare/blindrsa-ts": "^0.4.6",
+    "@noble/post-quantum": "^0.7.1",
     "@tauri-apps/api": "^2.0.0",
     "@tauri-apps/plugin-notification": "^2.0.0",
     "@tauri-apps/plugin-sql": "^2.6.0",
