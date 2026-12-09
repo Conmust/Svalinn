@@ -6,8 +6,8 @@
 
 #[cfg(desktop)]
 mod gauge;
+mod secure_storage;
 
-#[cfg(desktop)]
 use tauri::Manager;
 
 /// The one migration the local message cache (`lib/message-cache.ts`) needs
@@ -121,10 +121,38 @@ pub fn run() {
     // unconditionally rather than behind `#[cfg(desktop)]`.
     let builder = builder.plugin(tauri_plugin_notification::init());
 
+    // Encrypted-at-rest private key storage (see `secure_storage.rs`'s
+    // header comment). Meaningful on every target, same as notifications
+    // and the SQLite cache above -- the private keys it replaces
+    // `localStorage` for exist on mobile builds too. Note this does NOT
+    // register `tauri_plugin_stronghold`'s own plugin/commands: those give
+    // the frontend a generic "open this vault file with this password"
+    // API, which is exactly the broad surface this module avoids by only
+    // ever exposing the three narrow, key-material-shaped commands below.
+    // Only the plugin's `Stronghold` snapshot-file wrapper type is reused,
+    // from ordinary Rust code, in `secure_storage.rs`.
+    let builder = builder.setup(|app| {
+        let storage = secure_storage::init(app.handle())?;
+        app.manage(storage);
+        Ok(())
+    });
+
     #[cfg(desktop)]
     let builder = builder
         .manage(gauge::GaugeState::new())
-        .invoke_handler(tauri::generate_handler![gauge::get_gauge_stats]);
+        .invoke_handler(tauri::generate_handler![
+            gauge::get_gauge_stats,
+            secure_storage::secure_get,
+            secure_storage::secure_set,
+            secure_storage::secure_remove,
+        ]);
+
+    #[cfg(not(desktop))]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        secure_storage::secure_get,
+        secure_storage::secure_set,
+        secure_storage::secure_remove,
+    ]);
 
     builder
         .run(tauri::generate_context!())

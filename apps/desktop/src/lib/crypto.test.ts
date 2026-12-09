@@ -217,9 +217,9 @@ describe('ensureDeviceKeypair does not leak across accounts on a shared browser'
     const tab = await freshTab(storage);
     await tab.ensureDeviceKeypair();
 
-    expect(tab.hasLocalKeypair()).toBe(true);
-    tab.forgetLocalDeviceIdentity();
-    expect(tab.hasLocalKeypair()).toBe(false);
+    expect(await tab.hasLocalKeypair()).toBe(true);
+    await tab.forgetLocalDeviceIdentity();
+    expect(await tab.hasLocalKeypair()).toBe(false);
     expect(tab.storedDeviceOwnerUserId()).toBeNull();
   });
 

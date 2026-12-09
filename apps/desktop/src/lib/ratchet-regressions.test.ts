@@ -463,7 +463,7 @@ describe('Ratchet regressions (reported by external review)', () => {
         // clearing it first already worked, per cases 072-075).
         const newIdentity = sodium.crypto_box_keypair();
         const newIdentityPublicB64 = sodium.to_base64(newIdentity.publicKey, sodium.base64_variants.ORIGINAL);
-        bob.crypto.adoptRecoveredKeypair({
+        await bob.crypto.adoptRecoveredKeypair({
           publicKey: newIdentityPublicB64,
           privateKey: sodium.to_base64(newIdentity.privateKey, sodium.base64_variants.ORIGINAL),
           deviceId: bob.deviceId,
@@ -507,7 +507,7 @@ describe('Ratchet regressions (reported by external review)', () => {
       await sodium.ready;
       const newIdentity = sodium.crypto_box_keypair();
       const newIdentityPublicB64 = sodium.to_base64(newIdentity.publicKey, sodium.base64_variants.ORIGINAL);
-      bob.crypto.adoptRecoveredKeypair({
+      await bob.crypto.adoptRecoveredKeypair({
         publicKey: newIdentityPublicB64,
         privateKey: sodium.to_base64(newIdentity.privateKey, sodium.base64_variants.ORIGINAL),
         deviceId: bob.deviceId,
