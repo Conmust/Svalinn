@@ -69,11 +69,11 @@ import { withTimeout, TimeoutError } from './timeout';
  * it, once, as early as possible in `runDeviceEncryptionSetup()`. A no-op
  * (and safe to call unconditionally) whenever there's no recorded owner yet
  * (a pre-existing or brand-new install) or it already matches. */
-function forgetStaleIdentityFromPreviousAccount(): void {
+async function forgetStaleIdentityFromPreviousAccount(): Promise<void> {
   const owner = storedDeviceOwnerUserId();
   const currentUserId = getCurrentUser()?.id ?? null;
   if (!owner || !currentUserId || owner === currentUserId) return;
-  forgetLocalDeviceIdentity();
+  await forgetLocalDeviceIdentity();
   forgetLocalRatchetIdentity();
   clearMessageHistoryCache().catch((e) =>
     console.warn('Failed to clear the previous account\'s local message cache on this shared device:', e)
@@ -368,7 +368,7 @@ export async function restoreFromBackup(passphrase: string): Promise<DeviceKeypa
     : await registerDevice(recovered.publicKey, 'Recovered device');
 
   const keypair: DeviceKeypair = { publicKey: recovered.publicKey, privateKey: recovered.privateKey, deviceId };
-  adoptRecoveredKeypair(keypair);
+  await adoptRecoveredKeypair(keypair);
   // Must happen BEFORE either caller resolves the device-ready gate
   // (`resolveRecoveryChoice`/`replaceActiveKeypair`), since that's what
   // can trigger `ensureRatchetReady()` -- see `importRecoveredRatchetIdentity`'s
@@ -389,7 +389,7 @@ export async function restoreFromBackup(passphrase: string): Promise<DeviceKeypa
  * generated with no prompt, same as always.
  */
 export async function needsRecoveryChoice(): Promise<boolean> {
-  if (hasLocalKeypair()) return false;
+  if (await hasLocalKeypair()) return false;
   // Uses the generous `BACKUP_EXISTENCE_CHECK_TIMEOUT_MS` bound, not the
   // shorter one `fetchKeyBackup()` defaults to for ordinary save/delete
   // calls -- see that constant's comment for why this specific call needs
@@ -497,7 +497,7 @@ async function runDeviceEncryptionSetup(attempt = 1): Promise<void> {
   // and idempotent -- a no-op on every call after the first actually wipes
   // something, since the owner marker it checks is itself removed by the
   // wipe. See `forgetStaleIdentityFromPreviousAccount`'s own doc comment.
-  forgetStaleIdentityFromPreviousAccount();
+  await forgetStaleIdentityFromPreviousAccount();
 
   // Step 1: does this device need to ask the user to choose? This is the
   // ONLY part that's retried -- it's the part that can fail AMBIGUOUSLY

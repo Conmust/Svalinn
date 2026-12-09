@@ -19,8 +19,17 @@ import sodium from 'libsodium-wrappers-sumo';
 import { registerDevice } from './devices';
 import { withTimeout, TimeoutError } from './timeout';
 import { getCurrentUser } from './auth';
+import * as secureStorage from './secure-storage';
 
 const PUBLIC_KEY_STORAGE_KEY = 'svalinn_e2ee_public_key';
+// The private half lives in `secure-storage.ts` (an encrypted Stronghold
+// vault under Tauri, falling back to this same `localStorage` key on the
+// web build) rather than in plain `localStorage` -- see that module's
+// header comment for why. Everything else in this file (public key,
+// device id, owner marker, cross-tab setup claim) is NOT secret, so it
+// stays in ordinary `localStorage`: there's no confidentiality benefit to
+// moving it, and keeping the device id synchronously readable (see
+// `getMyDeviceId`) matters for at least one hot, non-async call site.
 const PRIVATE_KEY_STORAGE_KEY = 'svalinn_e2ee_private_key';
 const DEVICE_ID_STORAGE_KEY = 'svalinn_e2ee_device_id';
 /** Which account this localStorage identity was generated for -- see
@@ -164,12 +173,16 @@ function ownerMatchesCurrentUser(): boolean {
   return ownerUserId === currentUserId;
 }
 
-function readStoredKeypair(): DeviceKeypair | null {
+async function readStoredKeypair(): Promise<DeviceKeypair | null> {
   try {
     const publicKey = localStorage.getItem(PUBLIC_KEY_STORAGE_KEY);
-    const privateKey = localStorage.getItem(PRIVATE_KEY_STORAGE_KEY);
     const deviceId = localStorage.getItem(DEVICE_ID_STORAGE_KEY);
-    if (!publicKey || !privateKey || !deviceId) return null;
+    // Read the (non-secret) public key/device id first and only reach for
+    // the vault if both are actually present -- skips an async round trip
+    // to secure storage on the common "nothing set up yet" path.
+    if (!publicKey || !deviceId) return null;
+    const privateKey = await secureStorage.getItem(PRIVATE_KEY_STORAGE_KEY);
+    if (!privateKey) return null;
     if (!ownerMatchesCurrentUser()) return null;
     return { publicKey, privateKey, deviceId };
   } catch {
@@ -224,11 +237,13 @@ function recordDeviceOwner(): void {
  * guards against. Not the same thing as merely losing storage access,
  * which `readStoredKeypair`'s own error handling already treats as
  * "nothing stored" without actively deleting anything. */
-export function forgetLocalDeviceIdentity(): void {
+export async function forgetLocalDeviceIdentity(): Promise<void> {
   keypairPromise = null;
+  await secureStorage.removeItem(PRIVATE_KEY_STORAGE_KEY).catch(() => {
+    /* best-effort, same as every other local write in this module */
+  });
   try {
     localStorage.removeItem(PUBLIC_KEY_STORAGE_KEY);
-    localStorage.removeItem(PRIVATE_KEY_STORAGE_KEY);
     localStorage.removeItem(DEVICE_ID_STORAGE_KEY);
     localStorage.removeItem(OWNER_USER_ID_STORAGE_KEY);
   } catch {
@@ -355,7 +370,7 @@ function clearSetupClaim(token: string): void {
 async function waitForKeypairFromAnotherTab(): Promise<DeviceKeypair | null> {
   const deadline = Date.now() + SETUP_CLAIM_WAIT_TIMEOUT_MS;
   while (Date.now() < deadline) {
-    const found = readStoredKeypair();
+    const found = await readStoredKeypair();
     if (found) return found;
     await new Promise((resolve) => setTimeout(resolve, SETUP_CLAIM_POLL_MS));
   }
@@ -364,14 +379,16 @@ async function waitForKeypairFromAnotherTab(): Promise<DeviceKeypair | null> {
 
 /**
  * True if this device already has a local keypair (whether generated here
- * or restored via `lib/recovery.ts`). Synchronous, so callers can decide
- * *before* calling `ensureDeviceKeypair()` whether they need to offer
- * passphrase recovery first -- see `App.svelte`'s
- * `setupDeviceEncryption()`, which checks this before ever generating a
- * fresh key.
+ * or restored via `lib/recovery.ts`). Callers decide *before* calling
+ * `ensureDeviceKeypair()` whether they need to offer passphrase recovery
+ * first -- see `App.svelte`'s `setupDeviceEncryption()`, which checks this
+ * before ever generating a fresh key. Async since the private half now
+ * lives behind `secure-storage.ts`'s (possibly out-of-process) vault
+ * rather than being a plain synchronous `localStorage` read -- every call
+ * site already awaits this from within an async function.
  */
-export function hasLocalKeypair(): boolean {
-  return readStoredKeypair() !== null;
+export async function hasLocalKeypair(): Promise<boolean> {
+  return (await readStoredKeypair()) !== null;
 }
 
 /** A reasonable default label for a newly-registered device. The user can
@@ -384,9 +401,11 @@ function defaultDeviceLabel(): string {
 /**
  * Returns this device's own X25519 keypair and device id (base64-encoded
  * keys), generating a keypair and registering a new device with the
- * server on first use. The private key is stored only in `localStorage`
- * and is never sent anywhere -- only the public half is ever part of a
- * request body.
+ * server on first use. The private key is stored only in `secure-storage.ts`'s
+ * vault (an encrypted-at-rest Stronghold snapshot under Tauri; `localStorage`
+ * as a fallback on the web build -- see that module's header comment) and
+ * is never sent anywhere -- only the public half is ever part of a request
+ * body.
  *
  * Per-device model: calling this again on the same device just returns
  * the existing keypair/device id without registering again. A different
@@ -405,7 +424,7 @@ function defaultDeviceLabel(): string {
 export function ensureDeviceKeypair(): Promise<DeviceKeypair> {
   if (!keypairPromise) {
     keypairPromise = (async () => {
-      const existing = readStoredKeypair();
+      const existing = await readStoredKeypair();
       if (existing) return existing;
 
       // Fail fast and clearly if this device simply can't persist a key at
@@ -452,8 +471,11 @@ export function ensureDeviceKeypair(): Promise<DeviceKeypair> {
         }
 
         try {
+          // Private key first: if the vault write fails, nothing below
+          // leaves a public key/device id pointing at a key this device
+          // can no longer prove it holds.
+          await secureStorage.setItem(PRIVATE_KEY_STORAGE_KEY, privateKey);
           localStorage.setItem(PUBLIC_KEY_STORAGE_KEY, publicKey);
-          localStorage.setItem(PRIVATE_KEY_STORAGE_KEY, privateKey);
           localStorage.setItem(DEVICE_ID_STORAGE_KEY, deviceId);
         } catch {
           throw new DeviceSetupError(
@@ -478,10 +500,10 @@ export function ensureDeviceKeypair(): Promise<DeviceKeypair> {
 
 /**
  * Adopts a keypair recovered from a passphrase backup (see
- * `lib/recovery.ts`) as THIS device's keypair: persists it to
- * `localStorage` exactly like a freshly-generated one, and primes the
- * in-memory promise so any later `ensureDeviceKeypair()` call just returns
- * it instead of generating a new key.
+ * `lib/recovery.ts`) as THIS device's keypair: persists it (the private
+ * half via `secure-storage.ts`, same as a freshly-generated one) and
+ * primes the in-memory promise so any later `ensureDeviceKeypair()` call
+ * just returns it instead of generating a new key.
  *
  * Callers choose `deviceId` themselves (see `lib/recovery.ts`'s
  * `restoreFromBackup`): either the ORIGINAL device id the backup was made
@@ -491,9 +513,9 @@ export function ensureDeviceKeypair(): Promise<DeviceKeypair> {
  * passed in is already valid server-side -- this function only ever
  * writes local storage, it never talks to the network itself.
  */
-export function adoptRecoveredKeypair(keypair: DeviceKeypair): void {
+export async function adoptRecoveredKeypair(keypair: DeviceKeypair): Promise<void> {
+  await secureStorage.setItem(PRIVATE_KEY_STORAGE_KEY, keypair.privateKey);
   localStorage.setItem(PUBLIC_KEY_STORAGE_KEY, keypair.publicKey);
-  localStorage.setItem(PRIVATE_KEY_STORAGE_KEY, keypair.privateKey);
   localStorage.setItem(DEVICE_ID_STORAGE_KEY, keypair.deviceId);
   recordDeviceOwner();
   keypairPromise = Promise.resolve(keypair);
