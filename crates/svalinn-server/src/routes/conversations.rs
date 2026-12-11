@@ -601,11 +601,19 @@ pub(crate) const MAX_ATTACHMENT_KEY_CIPHERTEXT_B64_CHARS: usize = 120;
 
 /// Longest `ratchet_header_json` accepted per recipient entry -- the
 /// envelope's `dh`/`pn`/`n` fields plus, only on a session's first message,
-/// the X3DH `initial` block (two or three more base64 32-byte keys). A few
-/// hundred characters covers the worst case with real headroom; the server
-/// never parses this field, only stores and returns it, so the cap exists
-/// purely to bound storage/transfer, not to validate its shape.
-pub(crate) const MAX_RATCHET_HEADER_JSON_CHARS: usize = 2000;
+/// the X3DH `initial` block. Before Stage B (see
+/// `docs/post-quantum-crypto-plan.md`) that block was just a handful of
+/// base64 32-byte X25519/Ed25519 keys, a few hundred characters at most.
+/// Stage B's hybrid handshake adds `usedMlKemPublicKey` (a 1184-byte
+/// ML-KEM-768 public key, ~1579 base64 chars) and `mlKemCipherText` (a
+/// 1088-byte ciphertext, ~1451 base64 chars) to that same block, on any
+/// first message to a peer that has published one -- which is most peers,
+/// since every ratchet-ready device publishes one by default. 4096 covers
+/// that worst case (~3250 chars of base64 payload plus JSON field-name/
+/// punctuation overhead) with real headroom; the server never parses this
+/// field, only stores and returns it, so the cap exists purely to bound
+/// storage/transfer, not to validate its shape.
+pub(crate) const MAX_RATCHET_HEADER_JSON_CHARS: usize = 4096;
 
 /// GET /api/v1/conversations/:id/participant-devices
 ///
