@@ -35,6 +35,8 @@ interface FakeServerDevice {
   identitySigningPublicKey?: string;
   signedPrekeyPublicKey?: string;
   signedPrekeySignature?: string;
+  mlKemPublicKey?: string;
+  mlKemPublicKeySignature?: string;
   oneTimePrekeys: Map<string, boolean>;
 }
 interface FakeSessionBackup {
@@ -94,7 +96,7 @@ vi.mock('./devices', async () => {
 
   async function uploadPrekeys(
     deviceId: string,
-    prekeys: { keyType: 'signed' | 'one_time'; publicKey: string; signature?: string }[]
+    prekeys: { keyType: 'signed' | 'ml_kem' | 'one_time'; publicKey: string; signature?: string }[]
   ): Promise<void> {
     const dev = fakeServer.devices.get(deviceId);
     if (!dev) throw new Error('unknown device in fake server');
@@ -102,6 +104,9 @@ vi.mock('./devices', async () => {
       if (pk.keyType === 'signed') {
         dev.signedPrekeyPublicKey = pk.publicKey;
         dev.signedPrekeySignature = pk.signature;
+      } else if (pk.keyType === 'ml_kem') {
+        dev.mlKemPublicKey = pk.publicKey;
+        dev.mlKemPublicKeySignature = pk.signature;
       } else {
         dev.oneTimePrekeys.set(pk.publicKey, false);
       }
@@ -137,6 +142,8 @@ vi.mock('./devices', async () => {
       signedPrekeySignature: dev.signedPrekeySignature as string,
       oneTimePrekeyId: oneTimePrekeyPublicKey ? `otpk-${oneTimePrekeyPublicKey}` : null,
       oneTimePrekeyPublicKey,
+      mlKemPublicKey: dev.mlKemPublicKey ?? null,
+      mlKemPublicKeySignature: dev.mlKemPublicKeySignature ?? null,
     };
   }
 

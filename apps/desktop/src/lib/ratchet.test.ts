@@ -43,6 +43,8 @@ interface FakeServerDevice {
   identitySigningPublicKey?: string;
   signedPrekeyPublicKey?: string;
   signedPrekeySignature?: string;
+  mlKemPublicKey?: string;
+  mlKemPublicKeySignature?: string;
   oneTimePrekeys: Map<string, boolean>; // publicKey -> consumed
 }
 interface FakeSessionBackup {
@@ -102,7 +104,7 @@ vi.mock('./devices', async () => {
 
   async function uploadPrekeys(
     deviceId: string,
-    prekeys: { keyType: 'signed' | 'one_time'; publicKey: string; signature?: string }[]
+    prekeys: { keyType: 'signed' | 'ml_kem' | 'one_time'; publicKey: string; signature?: string }[]
   ): Promise<void> {
     const dev = fakeServer.devices.get(deviceId);
     if (!dev) throw new Error('unknown device in fake server');
@@ -110,6 +112,9 @@ vi.mock('./devices', async () => {
       if (pk.keyType === 'signed') {
         dev.signedPrekeyPublicKey = pk.publicKey;
         dev.signedPrekeySignature = pk.signature;
+      } else if (pk.keyType === 'ml_kem') {
+        dev.mlKemPublicKey = pk.publicKey;
+        dev.mlKemPublicKeySignature = pk.signature;
       } else {
         dev.oneTimePrekeys.set(pk.publicKey, false);
       }
@@ -145,6 +150,8 @@ vi.mock('./devices', async () => {
       signedPrekeySignature: dev.signedPrekeySignature as string,
       oneTimePrekeyId: oneTimePrekeyPublicKey ? `otpk-${oneTimePrekeyPublicKey}` : null,
       oneTimePrekeyPublicKey,
+      mlKemPublicKey: dev.mlKemPublicKey ?? null,
+      mlKemPublicKeySignature: dev.mlKemPublicKeySignature ?? null,
     };
   }
 
@@ -375,5 +382,71 @@ describe('Double Ratchet session (ratchet.ts)', () => {
     const reassembled = { dh: header.dh, pn: header.pn, n: header.n, ciphertext: row.ciphertext, nonce: row.nonce, initial: header.initial };
 
     expect(await on(bob, ({ ratchet }) => ratchet.decryptMessage(alice.deviceId, reassembled))).toBe('split me up');
+  });
+
+  // --- Stage B: hybrid PQC (see ratchet.ts's "Post-quantum key agreement"
+  // header comment) -------------------------------------------------------
+  //
+  // `createDeviceHarness()`'s `ensureRatchetReady()` already publishes an
+  // ML-KEM prekey for every simulated device, so EVERY test above already
+  // exercises the hybrid encapsulate/decapsulate path end-to-end (both
+  // sides have one, so `bootstrapSessionAsInitiator` always encapsulates
+  // and `establishSessionAsResponder` always decapsulates) -- if that
+  // wiring derived mismatched shared keys, every round-trip test above
+  // would already be failing. These tests isolate the hybrid-specific
+  // behavior the round-trip tests only exercise incidentally: that the
+  // encapsulation is actually visible on the wire, and that an
+  // un-upgraded peer (no published ML-KEM prekey) still works via the
+  // classical-only fallback.
+
+  it('carries an ML-KEM encapsulation in the initial handshake header when both sides support it', async () => {
+    const alice = await createDeviceHarness();
+    const bob = await createDeviceHarness();
+
+    const env = await on(alice, ({ ratchet }) => ratchet.encryptMessage(bob.deviceId, 'hybrid hello'));
+    expect(env.initial?.usedMlKemPublicKey).toBeDefined();
+    expect(env.initial?.mlKemCipherText).toBeDefined();
+    expect(await on(bob, ({ ratchet }) => ratchet.decryptMessage(alice.deviceId, env))).toBe('hybrid hello');
+  });
+
+  it('falls back to a classical-only handshake when the peer has not published an ML-KEM prekey', async () => {
+    const alice = await createDeviceHarness();
+    const bob = await createDeviceHarness();
+
+    // Simulate Bob as a peer that hasn't upgraded to Stage B yet: his
+    // bundle simply omits the ML-KEM fields, same as a device still
+    // running the pre-Stage-B client.
+    const bobServerDevice = fakeServer.devices.get(bob.deviceId);
+    if (!bobServerDevice) throw new Error('bob device missing from fake server');
+    delete bobServerDevice.mlKemPublicKey;
+    delete bobServerDevice.mlKemPublicKeySignature;
+
+    const env = await on(alice, ({ ratchet }) => ratchet.encryptMessage(bob.deviceId, 'classical only'));
+    expect(env.initial?.usedMlKemPublicKey).toBeUndefined();
+    expect(env.initial?.mlKemCipherText).toBeUndefined();
+    expect(await on(bob, ({ ratchet }) => ratchet.decryptMessage(alice.deviceId, env))).toBe('classical only');
+  });
+
+  it('refuses to bootstrap against a tampered ML-KEM prekey signature', async () => {
+    const alice = await createDeviceHarness();
+    const bob = await createDeviceHarness();
+
+    const bobServerDevice = fakeServer.devices.get(bob.deviceId);
+    if (!bobServerDevice?.mlKemPublicKeySignature) throw new Error('bob should have published an ml_kem prekey');
+    bobServerDevice.mlKemPublicKeySignature = bobServerDevice.mlKemPublicKeySignature.startsWith('A')
+      ? `B${bobServerDevice.mlKemPublicKeySignature.slice(1)}`
+      : `A${bobServerDevice.mlKemPublicKeySignature.slice(1)}`;
+
+    // Must come from ALICE's own already-imported module instance, not a
+    // fresh `await import('./ratchet')` -- unlike the mocked `./devices`
+    // module (whose classes are stable across `vi.resetModules()`, since
+    // the mock factory's result is cached separately), `ratchet.ts` is a
+    // REAL module that gets a brand-new class per `createDeviceHarness()`
+    // generation, and bob's creation (after alice's) already moved
+    // "current" on to a later generation than alice's.
+    const { RatchetVerificationError } = alice.ratchet;
+    await expect(on(alice, ({ ratchet }) => ratchet.encryptMessage(bob.deviceId, 'hi'))).rejects.toBeInstanceOf(
+      RatchetVerificationError
+    );
   });
 });

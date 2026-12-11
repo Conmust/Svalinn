@@ -290,6 +290,14 @@ pub async fn set_signing_key(
 /// `decode_public_key` above (which is used for the identity key, where a
 /// wrong length would silently break every future message).
 const MAX_PREKEY_FIELD_B64_CHARS: usize = 128;
+/// Longest accepted base64 string for an ML-KEM-768 prekey's PUBLIC KEY
+/// specifically (its *signature* is still a normal Ed25519 one, bound by
+/// `MAX_PREKEY_FIELD_B64_CHARS` same as any other). ML-KEM-768 public keys
+/// are 1184 raw bytes -- base64-encode to 1580 characters (confirmed
+/// against the actual client-side encoding, `libsodium`'s `to_base64`
+/// ORIGINAL variant) -- far past `MAX_PREKEY_FIELD_B64_CHARS`'s 128, which
+/// was sized for X25519/Ed25519's 32-byte keys.
+const MAX_ML_KEM_PUBLIC_KEY_B64_CHARS: usize = 1800;
 /// Most one-time prekeys accepted in a single upload call.
 const MAX_ONE_TIME_PREKEYS_PER_UPLOAD: usize = 100;
 /// Most unconsumed one-time prekeys a device may have outstanding at once --
@@ -336,11 +344,17 @@ pub async fn upload_prekeys(
     }
 
     let mut signed: Option<&PrekeyUpload> = None;
+    let mut ml_kem: Option<&PrekeyUpload> = None;
     let mut one_time: Vec<&PrekeyUpload> = Vec::new();
     for entry in &payload.prekeys {
-        if entry.public_key.trim().is_empty() || entry.public_key.len() > MAX_PREKEY_FIELD_B64_CHARS {
+        let public_key_max = if entry.key_type == "ml_kem" {
+            MAX_ML_KEM_PUBLIC_KEY_B64_CHARS
+        } else {
+            MAX_PREKEY_FIELD_B64_CHARS
+        };
+        if entry.public_key.trim().is_empty() || entry.public_key.len() > public_key_max {
             return Err(AppError::BadRequest(format!(
-                "public_key must be 1-{MAX_PREKEY_FIELD_B64_CHARS} characters"
+                "public_key must be 1-{public_key_max} characters"
             )));
         }
         match entry.key_type.as_str() {
@@ -356,6 +370,21 @@ pub async fn upload_prekeys(
                 }
                 signed = Some(entry);
             }
+            "ml_kem" => {
+                // Same shape as "signed" -- a reusable, signed, single
+                // active row per device (see migration 0062) -- just a
+                // different underlying key type and length bound.
+                let sig = entry.signature.as_deref().unwrap_or("").trim();
+                if sig.is_empty() || sig.len() > MAX_PREKEY_FIELD_B64_CHARS {
+                    return Err(AppError::BadRequest("an ml_kem prekey requires a signature".into()));
+                }
+                if ml_kem.is_some() {
+                    return Err(AppError::BadRequest(
+                        "at most one ml_kem prekey may be uploaded per call".into(),
+                    ));
+                }
+                ml_kem = Some(entry);
+            }
             "one_time" => {
                 if entry.signature.is_some() {
                     return Err(AppError::BadRequest("a one-time prekey must not carry a signature".into()));
@@ -364,7 +393,7 @@ pub async fn upload_prekeys(
             }
             other => {
                 return Err(AppError::BadRequest(format!(
-                    "key_type must be \"signed\" or \"one_time\", got \"{other}\""
+                    "key_type must be \"signed\", \"ml_kem\", or \"one_time\", got \"{other}\""
                 )));
             }
         }
@@ -400,6 +429,19 @@ pub async fn upload_prekeys(
     // fetch in `ratchet.rs` always selects the single newest row.
     if let Some(entry) = signed {
         sqlx::query("INSERT INTO device_prekeys (device_id, key_type, public_key, signature) VALUES ($1, 'signed', $2, $3)")
+            .bind(device_id)
+            .bind(entry.public_key.trim())
+            .bind(entry.signature.as_deref().unwrap_or("").trim())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        accepted += 1;
+    }
+
+    // Same replace-outright behavior as the signed prekey above -- one
+    // active ml_kem row per device, never accumulated.
+    if let Some(entry) = ml_kem {
+        sqlx::query("INSERT INTO device_prekeys (device_id, key_type, public_key, signature) VALUES ($1, 'ml_kem', $2, $3)")
             .bind(device_id)
             .bind(entry.public_key.trim())
             .bind(entry.signature.as_deref().unwrap_or("").trim())
@@ -494,6 +536,14 @@ mod tests {
 
     fn fake_public_key(byte: u8) -> String {
         base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [byte; 32])
+    }
+
+    /// A realistic-length fake ML-KEM-768 public key (1184 bytes, same as
+    /// the real thing), to actually exercise
+    /// `MAX_ML_KEM_PUBLIC_KEY_B64_CHARS` rather than the much smaller
+    /// `fake_public_key`'s 32 bytes.
+    fn fake_ml_kem_public_key(byte: u8) -> String {
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, vec![byte; 1184])
     }
 
     #[tokio::test]
@@ -674,6 +724,98 @@ mod tests {
         match result {
             Err(AppError::BadRequest(_)) => {}
             other => panic!("expected BadRequest for a signed prekey missing its signature, got {other:?}"),
+        }
+
+        cleanup_test_user(&db, user).await;
+    }
+
+    #[tokio::test]
+    async fn upload_prekeys_accepts_an_ml_kem_prekey_and_replaces_it_on_rotation() {
+        let db = test_db().await;
+        let user = create_test_user(&db).await;
+        let device = register_device(
+            State(db.clone()),
+            CurrentUser(user),
+            Json(RegisterDeviceRequest { public_key: fake_public_key(80), device_label: "Laptop".into(), signing_public_key: None }),
+        )
+        .await
+        .expect("registering a device should succeed")
+        .0
+        .id;
+
+        let result = upload_prekeys(
+            State(db.clone()),
+            CurrentUser(user),
+            Path(device),
+            Json(UploadPrekeysRequest {
+                prekeys: vec![PrekeyUpload {
+                    key_type: "ml_kem".into(),
+                    public_key: fake_ml_kem_public_key(81),
+                    signature: Some(fake_public_key(82)),
+                }],
+            }),
+        )
+        .await
+        .expect("uploading a valid ml_kem prekey should succeed")
+        .0;
+        assert_eq!(result.accepted, 1);
+
+        // A second upload is a ROTATION -- it adds a new row rather than
+        // updating in place (same as the signed prekey: `fetch_prekey_bundle`
+        // always selects the newest row, so an old one simply stops being
+        // returned rather than needing to be deleted).
+        upload_prekeys(
+            State(db.clone()),
+            CurrentUser(user),
+            Path(device),
+            Json(UploadPrekeysRequest {
+                prekeys: vec![PrekeyUpload {
+                    key_type: "ml_kem".into(),
+                    public_key: fake_ml_kem_public_key(83),
+                    signature: Some(fake_public_key(84)),
+                }],
+            }),
+        )
+        .await
+        .expect("rotating the ml_kem prekey should succeed");
+
+        let row_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM device_prekeys WHERE device_id = $1 AND key_type = 'ml_kem'")
+                .bind(device)
+                .fetch_one(&db.pool)
+                .await
+                .expect("counting ml_kem rows should succeed");
+        assert_eq!(row_count, 2, "a rotation should insert a new row, not update the old one in place");
+
+        cleanup_test_user(&db, user).await;
+    }
+
+    #[tokio::test]
+    async fn upload_prekeys_rejects_an_ml_kem_prekey_with_no_signature() {
+        let db = test_db().await;
+        let user = create_test_user(&db).await;
+        let device = register_device(
+            State(db.clone()),
+            CurrentUser(user),
+            Json(RegisterDeviceRequest { public_key: fake_public_key(90), device_label: "Laptop".into(), signing_public_key: None }),
+        )
+        .await
+        .expect("registering a device should succeed")
+        .0
+        .id;
+
+        let result = upload_prekeys(
+            State(db.clone()),
+            CurrentUser(user),
+            Path(device),
+            Json(UploadPrekeysRequest {
+                prekeys: vec![PrekeyUpload { key_type: "ml_kem".into(), public_key: fake_ml_kem_public_key(91), signature: None }],
+            }),
+        )
+        .await;
+        match result {
+            Err(AppError::BadRequest(_)) => {}
+            other => panic!("expected BadRequest for an ml_kem prekey missing its signature, got {other:?}"),
         }
 
         cleanup_test_user(&db, user).await;

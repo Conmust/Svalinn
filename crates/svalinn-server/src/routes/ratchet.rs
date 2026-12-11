@@ -103,6 +103,29 @@ pub async fn fetch_prekey_bundle(
     let signed_prekey_signature = signed_prekey_signature
         .ok_or_else(|| AppError::Internal("a signed prekey row is missing its signature".into()))?;
 
+    // Optional, unlike the signed prekey above: a device that hasn't
+    // opted into Stage B (see `ratchet.ts`'s "Post-quantum key agreement"
+    // section) simply has no 'ml_kem' row, and the bundle degrades
+    // gracefully to classical-only -- no error, just both fields null.
+    let ml_kem_row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT public_key, signature FROM device_prekeys
+         WHERE device_id = $1 AND key_type = 'ml_kem'
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(device_id)
+    .fetch_optional(&db.pool)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    // The 'ml_kem' row's signature is non-null by the same DB constraint
+    // that covers 'signed' (migration 0062); a malformed row with a null
+    // signature degrades to "no ml_kem prekey published" rather than
+    // erroring the whole bundle fetch, same philosophy as the one-time
+    // prekey's best-effort claim below.
+    let (ml_kem_public_key, ml_kem_public_key_signature) = match ml_kem_row {
+        Some((public_key, Some(signature))) => (Some(public_key), Some(signature)),
+        _ => (None, None),
+    };
+
     // Atomically claim one unconsumed one-time prekey, if any -- `FOR
     // UPDATE SKIP LOCKED` means two concurrent bootstraps race for
     // DIFFERENT rows rather than blocking on or double-claiming the same
@@ -140,6 +163,8 @@ pub async fn fetch_prekey_bundle(
         signed_prekey_signature,
         one_time_prekey_id,
         one_time_prekey_public_key,
+        ml_kem_public_key,
+        ml_kem_public_key_signature,
     }))
 }
 
@@ -423,6 +448,67 @@ mod tests {
             .0;
         assert!(second.one_time_prekey_id.is_none(), "the one-time prekey must not be handed out twice");
         assert_eq!(second.signed_prekey_public_key, bundle.signed_prekey_public_key);
+
+        cleanup_test_user(&db, alice).await;
+        cleanup_test_user(&db, bob).await;
+    }
+
+    #[tokio::test]
+    async fn fetch_prekey_bundle_includes_ml_kem_fields_only_once_published() {
+        let db = test_db().await;
+        let alice = create_test_user(&db).await;
+        let bob = create_test_user(&db).await;
+        let bob_device = register_test_device(&db, bob, 15, "Bob's Tablet").await;
+
+        let _ = upload_prekeys(
+            State(db.clone()),
+            CurrentUser(bob),
+            Path(bob_device),
+            Json(UploadPrekeysRequest {
+                prekeys: vec![PrekeyUpload {
+                    key_type: "signed".into(),
+                    public_key: fake_public_key(16),
+                    signature: Some(fake_public_key(17)),
+                }],
+            }),
+        )
+        .await
+        .expect("uploading the signed prekey should succeed");
+
+        let before = fetch_prekey_bundle(State(db.clone()), CurrentUser(alice), Path(bob_device))
+            .await
+            .expect("fetching a prekey bundle should succeed")
+            .0;
+        assert!(before.ml_kem_public_key.is_none(), "a device that hasn't published ml_kem yet should get nulls back");
+        assert!(before.ml_kem_public_key_signature.is_none());
+
+        let ml_kem_public_key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, vec![18u8; 1184]);
+        let ml_kem_signature = fake_public_key(19);
+        let _ = upload_prekeys(
+            State(db.clone()),
+            CurrentUser(bob),
+            Path(bob_device),
+            Json(UploadPrekeysRequest {
+                prekeys: vec![PrekeyUpload {
+                    key_type: "ml_kem".into(),
+                    public_key: ml_kem_public_key.clone(),
+                    signature: Some(ml_kem_signature.clone()),
+                }],
+            }),
+        )
+        .await
+        .expect("uploading the ml_kem prekey should succeed");
+
+        let after = fetch_prekey_bundle(State(db.clone()), CurrentUser(alice), Path(bob_device))
+            .await
+            .expect("fetching a prekey bundle should succeed")
+            .0;
+        assert_eq!(after.ml_kem_public_key.as_deref(), Some(ml_kem_public_key.as_str()));
+        assert_eq!(after.ml_kem_public_key_signature.as_deref(), Some(ml_kem_signature.as_str()));
+        assert_eq!(
+            after.signed_prekey_public_key, before.signed_prekey_public_key,
+            "publishing an ml_kem prekey must not disturb the unrelated signed prekey"
+        );
 
         cleanup_test_user(&db, alice).await;
         cleanup_test_user(&db, bob).await;

@@ -117,8 +117,11 @@ pub struct ParticipantDevice {
 
 /// One row of `device_prekeys`, as uploaded by a device. `signature` is
 /// required for `key_type = "signed"` (an Ed25519 signature over
-/// `public_key`'s bytes, by the device's identity signing key) and must be
-/// absent for `key_type = "one_time"` -- see `upload_prekeys`'s validation.
+/// `public_key`'s bytes, by the device's identity signing key), also
+/// required for `key_type = "ml_kem"` (same signing identity, over the
+/// ML-KEM-768 public key instead -- see `ratchet.ts`'s "Post-quantum key
+/// agreement" section / migration 0062), and must be absent for
+/// `key_type = "one_time"` -- see `upload_prekeys`'s validation.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PrekeyUpload {
     pub key_type: String,
@@ -146,6 +149,12 @@ pub struct PrekeyBundle {
     pub signed_prekey_signature: String,
     pub one_time_prekey_id: Option<Uuid>,
     pub one_time_prekey_public_key: Option<String>,
+    /// This device's ML-KEM-768 prekey (migration 0062), if it has
+    /// published one -- null for a device that hasn't opted into Stage B
+    /// yet. Field names match the client's `pqc.ts`'s
+    /// `HybridPrekeyMaterial`.
+    pub ml_kem_public_key: Option<String>,
+    pub ml_kem_public_key_signature: Option<String>,
 }
 
 /// A device's own view of its remaining one-time prekey count, so its
