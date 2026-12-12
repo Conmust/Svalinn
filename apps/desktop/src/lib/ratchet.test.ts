@@ -14,12 +14,29 @@
 // here only for test convenience. The fake server (`fakeServer` below) is
 // the one thing genuinely shared between them, standing in for the real
 // `svalinn-server`.
+//
+// `secure-storage.ts`'s web-build fallback now refuses to write a secret
+// unwrapped (see its own header comment) -- it writes through
+// `web-crypto-vault.ts`'s IndexedDB-backed vault instead of plain
+// `localStorage`, same as a real browser would. So each simulated device
+// needs its own fake IndexedDB too, paired with its own fake
+// `localStorage`, or `ensureDeviceKeypair()`/`ensureRatchetReady()` would
+// throw instead of persisting a key, the same way they would in a browser
+// with IndexedDB disabled. `fake-indexeddb` is the same in-memory,
+// pure-JS implementation `web-crypto-vault.test.ts` and
+// `message-history.test.ts` already use.
+import 'fake-indexeddb/auto';
+import { IDBFactory } from 'fake-indexeddb';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // --- Fake localStorage, one instance per simulated device -----------------
 
 class FakeLocalStorage {
   private store = new Map<string, string>();
+  /** This device's IndexedDB, paired with its `localStorage` the same way
+   * a real device has exactly one of each -- see `activate` below, which
+   * sets both globals from this one object. */
+  readonly idb = new IDBFactory();
   getItem(key: string): string | null {
     return this.store.has(key) ? (this.store.get(key) as string) : null;
   }
@@ -247,6 +264,7 @@ interface DeviceHarness {
 
 function activate(device: Pick<DeviceHarness, 'storage'>): void {
   (globalThis as unknown as { localStorage: FakeLocalStorage }).localStorage = device.storage;
+  (globalThis as unknown as { indexedDB: IDBFactory }).indexedDB = device.storage.idb;
 }
 
 async function on<T>(device: DeviceHarness, fn: (mods: Pick<DeviceHarness, 'ratchet' | 'crypto'>) => Promise<T>): Promise<T> {
@@ -258,6 +276,7 @@ async function createDeviceHarness(): Promise<DeviceHarness> {
   vi.resetModules();
   const storage = new FakeLocalStorage();
   (globalThis as unknown as { localStorage: FakeLocalStorage }).localStorage = storage;
+  (globalThis as unknown as { indexedDB: IDBFactory }).indexedDB = storage.idb;
   const ratchet = await import('./ratchet');
   const crypto = await import('./crypto');
   const { deviceId } = await crypto.ensureDeviceKeypair();
@@ -320,6 +339,7 @@ describe('Double Ratchet session (ratchet.ts)', () => {
     vi.resetModules();
     const legacyStorage = new FakeLocalStorage();
     (globalThis as unknown as { localStorage: FakeLocalStorage }).localStorage = legacyStorage;
+    (globalThis as unknown as { indexedDB: IDBFactory }).indexedDB = legacyStorage.idb;
     const legacyCrypto = await import('./crypto');
     const { deviceId: legacyDeviceId } = await legacyCrypto.ensureDeviceKeypair();
 

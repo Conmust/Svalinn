@@ -14,11 +14,20 @@
 //
 // Shares the same fake-server/per-device-harness pattern as the other two
 // ratchet test files -- see `ratchet.test.ts`'s header comment for how it
-// works.
+// works, including why each simulated device needs its own fake
+// IndexedDB paired with its own fake `localStorage` now that
+// `secure-storage.ts`'s web-build fallback writes through
+// `web-crypto-vault.ts`'s vault instead of plain `localStorage`.
+import 'fake-indexeddb/auto';
+import { IDBFactory } from 'fake-indexeddb';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 class FakeLocalStorage {
   private store = new Map<string, string>();
+  /** This device's IndexedDB, paired with its `localStorage` the same way
+   * a real device has exactly one of each -- see `activate` below, which
+   * sets both globals from this one object. */
+  readonly idb = new IDBFactory();
   getItem(key: string): string | null {
     return this.store.has(key) ? (this.store.get(key) as string) : null;
   }
@@ -222,6 +231,7 @@ interface DeviceHarness {
 
 function activate(device: Pick<DeviceHarness, 'storage'>): void {
   (globalThis as unknown as { localStorage: FakeLocalStorage }).localStorage = device.storage;
+  (globalThis as unknown as { indexedDB: IDBFactory }).indexedDB = device.storage.idb;
 }
 
 async function on<T>(device: DeviceHarness, fn: (mods: Pick<DeviceHarness, 'ratchet' | 'crypto'>) => Promise<T>): Promise<T> {
@@ -233,6 +243,7 @@ async function createDeviceHarness(): Promise<DeviceHarness> {
   vi.resetModules();
   const storage = new FakeLocalStorage();
   (globalThis as unknown as { localStorage: FakeLocalStorage }).localStorage = storage;
+  (globalThis as unknown as { indexedDB: IDBFactory }).indexedDB = storage.idb;
   const ratchet = await import('./ratchet');
   const crypto = await import('./crypto');
   const { deviceId } = await crypto.ensureDeviceKeypair();
@@ -353,6 +364,7 @@ describe('Ratchet smoke tests (fast, broad happy-path sanity)', () => {
     vi.resetModules();
     const bareStorage = new FakeLocalStorage();
     (globalThis as unknown as { localStorage: FakeLocalStorage }).localStorage = bareStorage;
+    (globalThis as unknown as { indexedDB: IDBFactory }).indexedDB = bareStorage.idb;
     const bareCrypto = await import('./crypto');
     const { deviceId: bareDeviceId } = await bareCrypto.ensureDeviceKeypair();
     // Deliberately never call ensureRatchetReady() for this device, so it
@@ -396,6 +408,7 @@ describe('Ratchet smoke tests (fast, broad happy-path sanity)', () => {
     vi.resetModules();
     const bareStorage = new FakeLocalStorage();
     (globalThis as unknown as { localStorage: FakeLocalStorage }).localStorage = bareStorage;
+    (globalThis as unknown as { indexedDB: IDBFactory }).indexedDB = bareStorage.idb;
     const bareCrypto = await import('./crypto');
     const { deviceId: bareDeviceId } = await bareCrypto.ensureDeviceKeypair();
 

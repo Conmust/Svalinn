@@ -21,10 +21,25 @@
 // a real second tab would, while both point at the SAME shared
 // `FakeLocalStorage` instance, exactly like two real tabs on one origin
 // share one browser-level `localStorage`.
+// `secure-storage.ts`'s web-build fallback now refuses to write a secret
+// unwrapped (see its own header comment) -- it writes through
+// `web-crypto-vault.ts`'s IndexedDB-backed vault instead of plain
+// `localStorage`, same as a real browser would. So every fake "tab" here
+// needs its own fake IndexedDB too, not just its own fake `localStorage`,
+// or `ensureDeviceKeypair()` would throw instead of persisting a key, the
+// same way it would in a browser with IndexedDB disabled. `fake-indexeddb`
+// is the same in-memory, pure-JS implementation `web-crypto-vault.test.ts`
+// and `message-history.test.ts` already use.
+import 'fake-indexeddb/auto';
+import { IDBFactory } from 'fake-indexeddb';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 class FakeLocalStorage {
   private store = new Map<string, string>();
+  /** This "tab"'s/"origin"'s IndexedDB, paired with its `localStorage` the
+   * same way a real browser profile has exactly one of each -- see
+   * `activate` below, which sets both globals from this one object. */
+  readonly idb = new IDBFactory();
   getItem(key: string): string | null {
     return this.store.has(key) ? (this.store.get(key) as string) : null;
   }
@@ -54,6 +69,7 @@ vi.mock('./devices', () => ({
 
 function activate(storage: FakeLocalStorage): void {
   (globalThis as unknown as { localStorage: FakeLocalStorage }).localStorage = storage;
+  (globalThis as unknown as { indexedDB: IDBFactory }).indexedDB = storage.idb;
 }
 
 /** Imports a fresh instance of `./crypto`, as a new tab/window sharing

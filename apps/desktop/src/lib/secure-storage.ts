@@ -33,10 +33,14 @@
 // non-extractable `CryptoKey` rather than written in the clear -- see
 // that module's header comment for why that's a real encryption-at-rest
 // boundary and not just moving the same plaintext around. A value from
-// before that module existed (or from a browser where it genuinely can't
-// be used -- see its own `isAvailable`) is still read and used exactly as
-// before; `getItem` below self-heals it into the wrapped format in the
-// background rather than requiring a dedicated migration.
+// before that module existed is still read and used exactly as before;
+// `getItem` below self-heals it into the wrapped format in the background
+// rather than requiring a dedicated migration. `setItem`, though, never
+// writes a new value unwrapped: in a browser where the vault genuinely
+// can't be used (see `web-crypto-vault.ts`'s own `isAvailable`), it throws
+// instead of falling back to a clear-text `localStorage` write -- there is
+// no such thing as a "degraded but still safe" plaintext write for the
+// key material this module exists to protect.
 import { invoke } from '@tauri-apps/api/core';
 import * as webCryptoVault from './web-crypto-vault';
 
@@ -116,18 +120,32 @@ export async function getItem(key: string): Promise<string | null> {
  * knows how to turn that into a `DeviceSetupError` the same way a failed
  * `localStorage.setItem` does today -- this function itself doesn't swallow
  * write failures, only read failures, since a caller that thinks a write
- * succeeded when it didn't is worse than one that sees the failure). */
+ * succeeded when it didn't is worse than one that sees the failure).
+ *
+ * On the web build this never writes `value` itself to `localStorage` --
+ * only `webCryptoVault.wrap(value)`'s ciphertext. If the vault genuinely
+ * isn't usable here (old/unusual browser, non-secure context, IndexedDB
+ * or WebCrypto disabled), this throws instead of silently falling back to
+ * a clear-text write: the values that go through this module are exactly
+ * the ones this file's header comment says should never have sat in
+ * plaintext in the first place, so a caller that can't learn its write
+ * didn't happen would be worse off than one that sees the failure --
+ * same reasoning as the Tauri path above, extended to this one. Callers
+ * already have to handle a rejected write (see the Tauri case), so this
+ * adds no new failure shape for them to learn. */
 export async function setItem(key: string, value: string): Promise<void> {
   if (await detectTauri()) {
     await invoke('secure_set', { key, value });
     return;
   }
-  // Wrap before writing whenever the vault is usable here; fall back to
-  // plain `localStorage` (today's pre-existing behavior) only when it
-  // genuinely isn't -- an old/unusual browser, or IndexedDB/WebCrypto
-  // disabled -- rather than losing the write outright.
-  const wrapped = (await webCryptoVault.isAvailable()) ? await webCryptoVault.wrap(value).catch(() => null) : null;
-  localStorage.setItem(key, wrapped ?? value);
+  if (!(await webCryptoVault.isAvailable())) {
+    throw new Error(
+      'secure-storage: no encrypted vault is available in this browser (IndexedDB/WebCrypto ' +
+        'unavailable or this page is not a secure context), and sensitive values are never ' +
+        'written to localStorage unwrapped'
+    );
+  }
+  localStorage.setItem(key, await webCryptoVault.wrap(value));
 }
 
 /** Removes `key` if present; a no-op if it wasn't there, same as
