@@ -27,12 +27,18 @@
 // codebase, served without a Tauri backend at all, per `README.md`'s site
 // layout section), there is no Rust process to hold a vault password
 // outside the page's own origin, so there is nothing for this module to
-// call through to: it falls back to `localStorage`, exactly as every
-// caller already did before this file existed. That's not a regression --
-// it's the status quo for that one deployment target, called out
-// explicitly here instead of silently inherited, so a future reader isn't
-// left assuming the web build got the same fix the desktop/mobile one did.
+// call through to Tauri's commands for. Instead it falls back to
+// `web-crypto-vault.ts`: `localStorage` still holds the stored bytes (no
+// Rust process here to hold them instead), but wrapped under a
+// non-extractable `CryptoKey` rather than written in the clear -- see
+// that module's header comment for why that's a real encryption-at-rest
+// boundary and not just moving the same plaintext around. A value from
+// before that module existed (or from a browser where it genuinely can't
+// be used -- see its own `isAvailable`) is still read and used exactly as
+// before; `getItem` below self-heals it into the wrapped format in the
+// background rather than requiring a dedicated migration.
 import { invoke } from '@tauri-apps/api/core';
+import * as webCryptoVault from './web-crypto-vault';
 
 /** Resolved once, the first time any call needs it, rather than probed on
  * every single `getItem`/`setItem`/`removeItem` -- same reasoning as
@@ -72,11 +78,36 @@ export async function getItem(key: string): Promise<string | null> {
       return null;
     }
   }
+  let raw: string | null;
   try {
-    return localStorage.getItem(key);
+    raw = localStorage.getItem(key);
   } catch {
     return null;
   }
+  if (raw === null) return null;
+  if (!webCryptoVault.isWrapped(raw)) {
+    // A pre-existing plaintext value (or `web-crypto-vault.ts` genuinely
+    // unavailable in this browser) -- return it as-is, the same value a
+    // caller would have gotten before this module's vault existed, and
+    // try to upgrade it into the wrapped format for next time. Fire-and-
+    // forget: this read must not block on (or fail because of) the
+    // write-back, and a failed upgrade just means this value stays
+    // plaintext a while longer, not a lost or corrupted read.
+    webCryptoVault
+      .isAvailable()
+      .then((available) => (available ? webCryptoVault.wrap(raw as string) : null))
+      .then((wrapped) => {
+        if (wrapped) localStorage.setItem(key, wrapped);
+      })
+      .catch(() => {
+        /* best-effort upgrade; the plaintext value this call already returned is unaffected */
+      });
+    return raw;
+  }
+  // Wrapped but undecryptable (lost/corrupted vault key, tampered value)
+  // is treated the same as "nothing stored" -- there is no safe fallback
+  // to plaintext for a value that was deliberately encrypted.
+  return await webCryptoVault.unwrap(raw);
 }
 
 /** Stores `value` under `key`, overwriting whatever was there before.
@@ -91,7 +122,12 @@ export async function setItem(key: string, value: string): Promise<void> {
     await invoke('secure_set', { key, value });
     return;
   }
-  localStorage.setItem(key, value);
+  // Wrap before writing whenever the vault is usable here; fall back to
+  // plain `localStorage` (today's pre-existing behavior) only when it
+  // genuinely isn't -- an old/unusual browser, or IndexedDB/WebCrypto
+  // disabled -- rather than losing the write outright.
+  const wrapped = (await webCryptoVault.isAvailable()) ? await webCryptoVault.wrap(value).catch(() => null) : null;
+  localStorage.setItem(key, wrapped ?? value);
 }
 
 /** Removes `key` if present; a no-op if it wasn't there, same as
