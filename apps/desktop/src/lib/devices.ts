@@ -144,11 +144,16 @@ export async function setSigningKey(deviceId: string, signingPublicKeyBase64: st
   }
 }
 
-/** One prekey to upload: either `{ keyType: "signed", publicKey, signature
- * }` (replaces this device's previous active signed prekey) or `{ keyType:
+/** One prekey to upload: `{ keyType: "signed", publicKey, signature }`
+ * (replaces this device's previous active X25519 signed prekey), `{
+ * keyType: "ml_kem", publicKey, signature }` (replaces this device's
+ * previous active ML-KEM-768 prekey -- see `ratchet.ts`'s "Post-quantum
+ * key agreement" section / `pqc.ts`'s `HybridPrekeyMaterial`; same
+ * signed-and-replaced shape as `"signed"`, just a different DH-vs-KEM
+ * public key under the same Ed25519 signing identity), or `{ keyType:
  * "one_time", publicKey }` (always additive). */
 export interface PrekeyUpload {
-  keyType: 'signed' | 'one_time';
+  keyType: 'signed' | 'ml_kem' | 'one_time';
   publicKey: string;
   signature?: string;
 }
@@ -196,6 +201,13 @@ export interface PrekeyBundle {
   signedPrekeySignature: string;
   oneTimePrekeyId: string | null;
   oneTimePrekeyPublicKey: string | null;
+  /** This device's ML-KEM-768 prekey, if it has published one (see
+   * `ratchet.ts`'s "Post-quantum key agreement" section) -- null for a
+   * device that hasn't opted in yet. Field names match `pqc.ts`'s
+   * `HybridPrekeyMaterial`. Consumed by `bootstrapSessionAsInitiator`'s
+   * Stage B hybrid X3DH step when present. */
+  mlKemPublicKey: string | null;
+  mlKemPublicKeySignature: string | null;
 }
 
 /** Thrown when a device hasn't published a signed prekey (or a signing
@@ -232,6 +244,8 @@ export async function fetchPrekeyBundle(deviceId: string): Promise<PrekeyBundle>
     signedPrekeySignature: body.signed_prekey_signature,
     oneTimePrekeyId: body.one_time_prekey_id,
     oneTimePrekeyPublicKey: body.one_time_prekey_public_key,
+    mlKemPublicKey: body.ml_kem_public_key ?? null,
+    mlKemPublicKeySignature: body.ml_kem_public_key_signature ?? null,
   };
 }
 

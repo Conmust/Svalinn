@@ -146,16 +146,23 @@ code -- no server-side `device_prekeys` schema change, no wire format
 actually shipped. Ships nothing user-visible -- Stage B is where this
 plumbing gets connected to the real handshake.
 
-**Stage B -- hybrid X3DH.** Wire the ML-KEM encapsulation/decapsulation
-into `bootstrapSessionAsInitiator`/`establishSessionAsResponder` as a
-fifth `deriveX3DHSharedKey` input, gated on both sides' prekey bundle
-actually carrying an ML-KEM public key (an old client's bundle simply
-omits it, and the handshake falls back to the current 4-DH construction --
-no flag day, no forced simultaneous upgrade, same spirit as
-`usedOneTimePrekeyPublicKey`'s existing optional-field backward
-compatibility). This is the user-visible migration: new conversations
-bootstrapped after both participants have upgraded get PQC-hybrid
-protection; everything else keeps working exactly as today.
+**Stage B -- hybrid X3DH. Done (added 2026-12-11).** Every ratchet-ready
+device now generates, rotates, and publishes an ML-KEM-768 prekey
+(`ensureMlKemPrekey` in `ratchet.ts`, same lifecycle as the X25519 signed
+prekey, migration 0062's `device_prekeys` schema change, and the
+`ml_kem_public_key`/`ml_kem_public_key_signature` fields on
+`PrekeyBundle`). `bootstrapSessionAsInitiator` encapsulates against the
+peer's published ML-KEM key (when present) and `establishSessionAsResponder`
+decapsulates with the matching local key, and the resulting shared secret
+is mixed in as a fifth, additive `deriveX3DHSharedKey` input -- gated on
+both sides' prekey bundle actually carrying an ML-KEM public key (an old
+client's bundle simply omits it, and the handshake falls back to the
+classical 4-DH construction -- no flag day, no forced simultaneous
+upgrade, same spirit as `usedOneTimePrekeyPublicKey`'s existing
+optional-field backward compatibility). This is the user-visible
+migration: new conversations bootstrapped after both participants have
+upgraded get PQC-hybrid protection; everything else keeps working
+exactly as today.
 
 **Stage C -- signing identity.** Add an ML-DSA (or SLH-DSA) signing
 keypair alongside the Ed25519 one, and have `verifySignedPrekey` accept
@@ -185,13 +192,9 @@ time pressure.
 
 ## Recommended next step
 
-Stage B: wire `pqc.ts`'s keygen into `ensureSigningIdentity`/
-`ensureSignedPrekey`'s existing lifecycle (generated, published,
-rotated alongside the X25519/Ed25519 keys), add the optional ML-KEM
-fields sketched in `HybridPrekeyMaterial`/`HybridHandshakeMaterial` to
-`PrekeyBundle`/`InitialHandshakeFields` (and the `device_prekeys`
-table), and make `deriveX3DHSharedKey` take the ML-KEM shared secret as
-a fifth, additive input -- gated on both sides' bundle actually
-carrying an ML-KEM key, so an un-upgraded peer falls back to today's
-4-DH construction with no flag day. This is the user-visible migration;
-Stage A's spike found nothing that should slow it down.
+Stage C: add an ML-DSA (or SLH-DSA) signing keypair alongside the
+Ed25519 one, and have `verifySignedPrekey` (and Stage B's new
+`verifyMlKemPrekey`) accept either signature, as described above. Lower
+urgency than Stage B was -- see Stage C's own entry for why -- so this
+can wait for a quieter moment; nothing about Stage B's shipped hybrid
+handshake blocks it.

@@ -55,8 +55,25 @@ import {
   type PrekeyBundle,
   type ConsumedSkippedKey,
 } from './devices';
+import { generateMlKemKeypair, encapsulate, decapsulate } from './pqc';
+import * as secureStorage from './secure-storage';
 
 export { RatchetNotSupportedError };
+
+// --- Post-quantum key agreement (Stage B of docs/post-quantum-crypto-plan.md) ---
+//
+// Hybrid X3DH: every ratchet-capable device also generates (and rotates)
+// an ML-KEM-768 keypair (`pqc.ts`, Stage A's spike) with the same
+// publish/rotate/retire lifecycle as the X25519 signed prekey below
+// (`ensureMlKemPrekey`). When BOTH sides of a handshake have one --
+// `bootstrapSessionAsInitiator` sees `bundle.mlKemPublicKey` on the
+// responder's published bundle -- the initiator encapsulates a shared
+// secret against it and that secret becomes a fifth, additive input to
+// `deriveX3DHSharedKey`'s HKDF, alongside the classical dh1-dh4. An
+// un-upgraded peer's bundle simply omits the key, and the handshake falls
+// back to today's 4-DH construction with no flag day -- same backward-
+// compatibility spirit as `usedOneTimePrekeyPublicKey`'s existing
+// optional-field design.
 
 // --- Base64 helpers (same ORIGINAL variant/convention as crypto.ts) -------
 //
@@ -322,6 +339,19 @@ export interface InitialHandshakeFields {
    * envelopes from before this field existed -- absent, the responder
    * falls back to assuming its current key, exactly as before. */
   usedSignedPrekeyPublicKey?: string;
+  /** The hybrid PQC step (see this file's "Post-quantum key agreement"
+   * header comment), present only when the responder's bundle carried an
+   * ML-KEM prekey and the initiator encapsulated against it.
+   * `usedMlKemPublicKey` identifies WHICH of the responder's ML-KEM
+   * prekeys -- same rotation/versioning problem `usedSignedPrekeyPublicKey`
+   * solves, since the ML-KEM prekey rotates on the same interval.
+   * `mlKemCipherText` is the encapsulation itself, which the responder
+   * decapsulates with the matching local private key to recover the same
+   * shared secret the initiator derived. Both absent (not merely null, for
+   * the same backward-compatibility reason `usedSignedPrekeyPublicKey` is
+   * optional) when either side doesn't support this yet. */
+  usedMlKemPublicKey?: string;
+  mlKemCipherText?: string;
 }
 
 /** What actually travels with a Double Ratchet-encrypted message. `dh`,
@@ -582,13 +612,27 @@ function ratchetDecrypt(state: RatchetState, envelope: RatchetEnvelope): Ratchet
 
 const X3DH_INFO = 'SvalinnX3DH';
 
-/** Mixes the (three or four) DH outputs from an X3DH handshake into one
- * 32-byte shared secret. A zero salt is standard practice for X3DH when,
- * as here, there's no separately-agreed salt value to use instead -- the
- * secrecy comes entirely from the DH outputs themselves, which neither
- * party could compute without one of the private keys involved. */
-function deriveX3DHSharedKey(dh1: Uint8Array, dh2: Uint8Array, dh3: Uint8Array, dh4: Uint8Array | null): Uint8Array {
-  const parts = dh4 ? [dh1, dh2, dh3, dh4] : [dh1, dh2, dh3];
+/** Mixes the (three to five) DH/KEM outputs from an X3DH handshake into
+ * one 32-byte shared secret. A zero salt is standard practice for X3DH
+ * when, as here, there's no separately-agreed salt value to use instead
+ * -- the secrecy comes entirely from the DH outputs themselves, which
+ * neither party could compute without one of the private keys involved.
+ * `mlKemSharedSecret` is Stage B's hybrid PQC addition (see this file's
+ * "Post-quantum key agreement" header comment): a fifth, additive input,
+ * present only when both sides of this handshake support it. Appended
+ * last and independently of `dh4` -- the two are unrelated (one-time
+ * prekey vs. ML-KEM prekey), and either, both, or neither can be present
+ * on a given handshake. */
+function deriveX3DHSharedKey(
+  dh1: Uint8Array,
+  dh2: Uint8Array,
+  dh3: Uint8Array,
+  dh4: Uint8Array | null,
+  mlKemSharedSecret: Uint8Array | null = null
+): Uint8Array {
+  const parts = [dh1, dh2, dh3];
+  if (dh4) parts.push(dh4);
+  if (mlKemSharedSecret) parts.push(mlKemSharedSecret);
   const ikm = new Uint8Array(parts.reduce((sum, p) => sum + p.length, 0));
   let offset = 0;
   for (const part of parts) {
@@ -611,6 +655,31 @@ function verifySignedPrekey(bundle: PrekeyBundle): void {
   }
 }
 
+/** Verifies a bundle's ML-KEM prekey (Stage B's hybrid PQC step, see this
+ * file's "Post-quantum key agreement" header comment), the same way
+ * `verifySignedPrekey` verifies the classical signed prekey. A no-op when
+ * the bundle doesn't carry one (an un-upgraded peer) -- that's the
+ * backward-compatible case, not a verification failure. A published key
+ * with no signature, or a signature that doesn't verify, IS treated as a
+ * failure (not a silent fallback to classical-only): the server is
+ * expected to only ever hand back an authenticated key here, exactly as
+ * for the signed prekey, so either case points at tampering rather than
+ * at a peer that simply hasn't upgraded yet. */
+function verifyMlKemPrekey(bundle: PrekeyBundle): void {
+  if (!bundle.mlKemPublicKey) return;
+  if (!bundle.mlKemPublicKeySignature) {
+    throw new RatchetVerificationError();
+  }
+  const verified = sodium.crypto_sign_verify_detached(
+    fromB64(bundle.mlKemPublicKeySignature),
+    fromB64(bundle.mlKemPublicKey),
+    fromB64(bundle.identitySigningPublicKey)
+  );
+  if (!verified) {
+    throw new RatchetVerificationError();
+  }
+}
+
 /** Bootstraps a brand-new session as the INITIATOR: fetches `peerDeviceId`'s
  * published prekey bundle, verifies its signature, runs the X3DH DH
  * computations, and derives the session's initial state. The caller (see
@@ -619,6 +688,7 @@ function verifySignedPrekey(bundle: PrekeyBundle): void {
 async function bootstrapSessionAsInitiator(peerDeviceId: string): Promise<RatchetState> {
   const bundle = await fetchPrekeyBundle(peerDeviceId);
   verifySignedPrekey(bundle);
+  verifyMlKemPrekey(bundle);
 
   const { publicKey: myIdentityPublicKeyB64, privateKey: myIdentityPrivateKeyB64 } = await ensureDeviceKeypair();
   const myIdentityPrivateKey = fromB64(myIdentityPrivateKeyB64);
@@ -633,13 +703,28 @@ async function bootstrapSessionAsInitiator(peerDeviceId: string): Promise<Ratche
   const dh2 = dh(ephemeral.privateKey, theirIdentityPublic);
   const dh3 = dh(ephemeral.privateKey, theirSignedPrekeyPublic);
   const dh4 = theirOneTimePrekeyPublic ? dh(ephemeral.privateKey, theirOneTimePrekeyPublic) : null;
-  const sharedKey = deriveX3DHSharedKey(dh1, dh2, dh3, dh4);
+
+  // Hybrid PQC step (Stage B) -- see this file's "Post-quantum key
+  // agreement" header comment. Only when the peer has actually published
+  // an ML-KEM prekey; an un-upgraded peer's bundle simply omits it.
+  let mlKemSharedSecret: Uint8Array | null = null;
+  let usedMlKemPublicKey: string | undefined;
+  let mlKemCipherText: string | undefined;
+  if (bundle.mlKemPublicKey) {
+    const encapsulated = encapsulate(bundle.mlKemPublicKey);
+    mlKemSharedSecret = encapsulated.sharedSecret;
+    usedMlKemPublicKey = bundle.mlKemPublicKey;
+    mlKemCipherText = encapsulated.cipherText;
+  }
+
+  const sharedKey = deriveX3DHSharedKey(dh1, dh2, dh3, dh4, mlKemSharedSecret);
 
   const pendingInitialHeader: InitialHandshakeFields = {
     identityPublicKey: myIdentityPublicKeyB64,
     ephemeralPublicKey: b64(ephemeral.publicKey),
     usedOneTimePrekeyPublicKey: bundle.oneTimePrekeyPublicKey,
     usedSignedPrekeyPublicKey: bundle.signedPrekeyPublicKey,
+    ...(usedMlKemPublicKey && mlKemCipherText ? { usedMlKemPublicKey, mlKemCipherText } : {}),
   };
 
   return initRatchetAsInitiator(sharedKey, theirSignedPrekeyPublic, myIdentityPublicKey, theirIdentityPublic, pendingInitialHeader);
@@ -653,7 +738,7 @@ async function bootstrapSessionAsInitiator(peerDeviceId: string): Promise<Ratche
  * keys have to be kept locally rather than only published. */
 async function establishSessionAsResponder(peerDeviceId: string, initial: InitialHandshakeFields): Promise<RatchetState> {
   const currentSignedPrekeyPublic = localStorage.getItem(SIGNED_PREKEY_PUBLIC_KEY_STORAGE_KEY);
-  const currentSignedPrekeyPrivate = localStorage.getItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY);
+  const currentSignedPrekeyPrivate = await secureStorage.getItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY);
 
   // The sender's handshake may have been bootstrapped against a signed
   // prekey we've since rotated out (fetched before rotation, delivered
@@ -667,7 +752,7 @@ async function establishSessionAsResponder(peerDeviceId: string, initial: Initia
   let signedPrekeyPublic: string | null = currentSignedPrekeyPublic;
   let signedPrekeyPrivate: string | null = currentSignedPrekeyPrivate;
   if (initial.usedSignedPrekeyPublicKey && initial.usedSignedPrekeyPublicKey !== currentSignedPrekeyPublic) {
-    const retiredMatch = loadRetiredSignedPrekeys().find((r) => r.publicKey === initial.usedSignedPrekeyPublicKey);
+    const retiredMatch = (await loadRetiredSignedPrekeys()).find((r) => r.publicKey === initial.usedSignedPrekeyPublicKey);
     if (retiredMatch) {
       signedPrekeyPublic = retiredMatch.publicKey;
       signedPrekeyPrivate = retiredMatch.privateKey;
@@ -678,7 +763,7 @@ async function establishSessionAsResponder(peerDeviceId: string, initial: Initia
   }
 
   const oneTimePrekeyPrivate = initial.usedOneTimePrekeyPublicKey
-    ? findAndConsumeLocalOneTimePrekey(initial.usedOneTimePrekeyPublicKey)
+    ? await findAndConsumeLocalOneTimePrekey(initial.usedOneTimePrekeyPublicKey)
     : null;
   if (initial.usedOneTimePrekeyPublicKey && !oneTimePrekeyPrivate) {
     // Evicted locally (see `maintainOneTimePrekeys`'s bounded FIFO) or
@@ -704,7 +789,35 @@ async function establishSessionAsResponder(peerDeviceId: string, initial: Initia
   const dh2 = dh(myIdentityPrivateKey, theirEphemeralPublic);
   const dh3 = dh(mySignedPrekeyPrivate, theirEphemeralPublic);
   const dh4 = oneTimePrekeyPrivate ? dh(oneTimePrekeyPrivate, theirEphemeralPublic) : null;
-  const sharedKey = deriveX3DHSharedKey(dh1, dh2, dh3, dh4);
+
+  // Hybrid PQC step (Stage B) -- see this file's "Post-quantum key
+  // agreement" header comment. Unlike the one-time prekey above, this
+  // CANNOT gracefully degrade if the matching local private key is
+  // missing: the initiator already mixed its ML-KEM shared secret into
+  // `sharedKey` because it saw `usedMlKemPublicKey` on the bundle it
+  // fetched, so silently omitting it here would derive a DIFFERENT
+  // shared key than the initiator's -- not a reduced-margin fallback,
+  // a broken handshake. So this mirrors `signedPrekeyPublic`/
+  // `signedPrekeyPrivate` above (current, else a retired generation,
+  // else a hard failure), not `oneTimePrekeyPrivate`'s soft one.
+  let mlKemSharedSecret: Uint8Array | null = null;
+  if (initial.usedMlKemPublicKey && initial.mlKemCipherText) {
+    let mlKemPrivate: string | null = null;
+    if (initial.usedMlKemPublicKey === localStorage.getItem(ML_KEM_PUBLIC_KEY_STORAGE_KEY)) {
+      mlKemPrivate = await secureStorage.getItem(ML_KEM_PRIVATE_KEY_STORAGE_KEY);
+    } else {
+      const retiredMatch = (await loadRetiredMlKemPrekeys()).find((r) => r.publicKey === initial.usedMlKemPublicKey);
+      mlKemPrivate = retiredMatch ? retiredMatch.privateKey : null;
+    }
+    if (!mlKemPrivate) {
+      throw new DeviceSetupError(
+        'This device no longer has the ML-KEM prekey this handshake was bootstrapped against.'
+      );
+    }
+    mlKemSharedSecret = decapsulate(initial.mlKemCipherText, mlKemPrivate);
+  }
+
+  const sharedKey = deriveX3DHSharedKey(dh1, dh2, dh3, dh4, mlKemSharedSecret);
 
   const state = initRatchetAsResponder(
     sharedKey,
@@ -737,6 +850,17 @@ const SIGNED_PREKEY_RETIRED_STORAGE_KEY = 'svalinn_ratchet_signed_prekey_retired
 const SIGNED_PREKEY_RETIRED_KEEP = 3;
 const ONE_TIME_PREKEYS_STORAGE_KEY = 'svalinn_ratchet_one_time_prekeys';
 
+/** This device's ML-KEM-768 keypair (Stage B, see this file's
+ * "Post-quantum key agreement" header comment) -- same rotate/retire
+ * lifecycle as the signed prekey above, so `establishSessionAsResponder`
+ * can find the right private key for a handshake bootstrapped just
+ * before a rotation, exactly as it already does for the signed prekey. */
+const ML_KEM_PUBLIC_KEY_STORAGE_KEY = 'svalinn_ratchet_ml_kem_public_key';
+const ML_KEM_PRIVATE_KEY_STORAGE_KEY = 'svalinn_ratchet_ml_kem_private_key';
+const ML_KEM_CREATED_AT_STORAGE_KEY = 'svalinn_ratchet_ml_kem_created_at';
+const ML_KEM_RETIRED_STORAGE_KEY = 'svalinn_ratchet_ml_kem_retired';
+const ML_KEM_RETIRED_KEEP = 3;
+
 const SIGNED_PREKEY_ROTATE_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 const ONE_TIME_PREKEY_LOW_WATER_MARK = 10;
 const ONE_TIME_PREKEY_REPLENISH_BATCH = 20;
@@ -752,9 +876,16 @@ interface StoredOneTimePrekey {
   privateKey: string;
 }
 
-function loadOneTimePrekeys(): StoredOneTimePrekey[] {
+// Each entry is `{ publicKey, privateKey }` -- the private half is exactly
+// the key material `secure-storage.ts` exists to keep out of plain
+// `localStorage` (see that module's header comment), so the WHOLE array
+// lives there rather than splitting one entry's two fields across two
+// stores. The public halves being alongside their private ones in the
+// same vault costs nothing -- they're not secret on their own, there's
+// just no benefit to a separate store for them.
+async function loadOneTimePrekeys(): Promise<StoredOneTimePrekey[]> {
   try {
-    const raw = localStorage.getItem(ONE_TIME_PREKEYS_STORAGE_KEY);
+    const raw = await secureStorage.getItem(ONE_TIME_PREKEYS_STORAGE_KEY);
     return raw ? (JSON.parse(raw) as StoredOneTimePrekey[]) : [];
   } catch {
     return [];
@@ -766,34 +897,34 @@ function loadOneTimePrekeys(): StoredOneTimePrekey[] {
  * one-time prekeys to the server unless their private keys are actually
  * saved locally first (see its own comment). Every other call site treats
  * this as fire-and-forget, same as before -- see `storeOneTimePrekeys`. */
-function tryStoreOneTimePrekeys(keys: StoredOneTimePrekey[]): boolean {
+async function tryStoreOneTimePrekeys(keys: StoredOneTimePrekey[]): Promise<boolean> {
   try {
-    localStorage.setItem(ONE_TIME_PREKEYS_STORAGE_KEY, JSON.stringify(keys));
+    await secureStorage.setItem(ONE_TIME_PREKEYS_STORAGE_KEY, JSON.stringify(keys));
     return true;
   } catch {
     return false;
   }
 }
 
-function storeOneTimePrekeys(keys: StoredOneTimePrekey[]): void {
+async function storeOneTimePrekeys(keys: StoredOneTimePrekey[]): Promise<void> {
   // Best-effort -- see crypto.ts's `checkStorageAvailable` precedent; a
   // broken store here just means fewer one-time prekeys available
   // locally, not a correctness problem (X3DH degrades gracefully).
-  tryStoreOneTimePrekeys(keys);
+  await tryStoreOneTimePrekeys(keys);
 }
 
-function findAndConsumeLocalOneTimePrekey(publicKey: string): Uint8Array | null {
-  const keys = loadOneTimePrekeys();
+async function findAndConsumeLocalOneTimePrekey(publicKey: string): Promise<Uint8Array | null> {
+  const keys = await loadOneTimePrekeys();
   const idx = keys.findIndex((k) => k.publicKey === publicKey);
   if (idx === -1) return null;
   const [found] = keys.splice(idx, 1);
-  storeOneTimePrekeys(keys);
+  await storeOneTimePrekeys(keys);
   return fromB64(found.privateKey);
 }
 
 async function ensureSigningIdentity(deviceId: string): Promise<{ publicKey: string; privateKey: string }> {
   const existingPublic = localStorage.getItem(SIGNING_PUBLIC_KEY_STORAGE_KEY);
-  const existingPrivate = localStorage.getItem(SIGNING_PRIVATE_KEY_STORAGE_KEY);
+  const existingPrivate = await secureStorage.getItem(SIGNING_PRIVATE_KEY_STORAGE_KEY);
   if (existingPublic && existingPrivate) return { publicKey: existingPublic, privateKey: existingPrivate };
 
   const kp = sodium.crypto_sign_keypair();
@@ -812,8 +943,12 @@ async function ensureSigningIdentity(deviceId: string): Promise<{ publicKey: str
   // closed here means a storage failure throws before anything is
   // published, so a retry starts clean instead of orphaning the key.
   try {
+    // Private half first, into `secure-storage.ts`'s vault (see that
+    // module's header comment), same ordering discipline as `crypto.ts`'s
+    // `ensureDeviceKeypair`: a vault write failure must not leave a public
+    // key in plain `localStorage` with no private half behind it.
+    await secureStorage.setItem(SIGNING_PRIVATE_KEY_STORAGE_KEY, privateKey);
     localStorage.setItem(SIGNING_PUBLIC_KEY_STORAGE_KEY, publicKey);
-    localStorage.setItem(SIGNING_PRIVATE_KEY_STORAGE_KEY, privateKey);
   } catch {
     throw new DeviceSetupError(
       "This device cannot store its ratchet signing key (local storage is unavailable, full, or disabled)."
@@ -828,9 +963,12 @@ interface RetiredSignedPrekey {
   privateKey: string;
 }
 
-function loadRetiredSignedPrekeys(): RetiredSignedPrekey[] {
+// Stored as `{ publicKey, privateKey }` pairs -- see `loadOneTimePrekeys`'s
+// doc comment just above for why the whole array lives in secure storage
+// rather than splitting each entry's two fields across two stores.
+async function loadRetiredSignedPrekeys(): Promise<RetiredSignedPrekey[]> {
   try {
-    const raw = localStorage.getItem(SIGNED_PREKEY_RETIRED_STORAGE_KEY);
+    const raw = await secureStorage.getItem(SIGNED_PREKEY_RETIRED_STORAGE_KEY);
     return raw ? (JSON.parse(raw) as RetiredSignedPrekey[]) : [];
   } catch {
     return [];
@@ -839,7 +977,7 @@ function loadRetiredSignedPrekeys(): RetiredSignedPrekey[] {
 
 async function ensureSignedPrekey(deviceId: string, signingPrivateKey: Uint8Array): Promise<void> {
   const existingPublic = localStorage.getItem(SIGNED_PREKEY_PUBLIC_KEY_STORAGE_KEY);
-  const existingPrivate = localStorage.getItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY);
+  const existingPrivate = await secureStorage.getItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY);
   const createdAt = Number(localStorage.getItem(SIGNED_PREKEY_CREATED_AT_STORAGE_KEY) ?? '0');
   const isFresh = Boolean(existingPublic) && Boolean(existingPrivate) && Date.now() - createdAt < SIGNED_PREKEY_ROTATE_INTERVAL_MS;
   if (isFresh) return;
@@ -866,14 +1004,17 @@ async function ensureSignedPrekey(deviceId: string, signingPrivateKey: Uint8Arra
       // possibly more than one rotation ago, for a slow or offline peer --
       // can still be answered instead of silently failing the moment the
       // server starts advertising a different one.
-      const retired = [{ publicKey: existingPublic, privateKey: existingPrivate }, ...loadRetiredSignedPrekeys()].slice(
+      const retired = [{ publicKey: existingPublic, privateKey: existingPrivate }, ...(await loadRetiredSignedPrekeys())].slice(
         0,
         SIGNED_PREKEY_RETIRED_KEEP
       );
-      localStorage.setItem(SIGNED_PREKEY_RETIRED_STORAGE_KEY, JSON.stringify(retired));
+      await secureStorage.setItem(SIGNED_PREKEY_RETIRED_STORAGE_KEY, JSON.stringify(retired));
     }
+    // Private half into the vault before the (non-secret) public key/
+    // timestamp land in plain `localStorage` -- same ordering as
+    // `ensureSigningIdentity` above.
+    await secureStorage.setItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY, privateKey);
     localStorage.setItem(SIGNED_PREKEY_PUBLIC_KEY_STORAGE_KEY, publicKey);
-    localStorage.setItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY, privateKey);
     localStorage.setItem(SIGNED_PREKEY_CREATED_AT_STORAGE_KEY, String(Date.now()));
   } catch {
     throw new DeviceSetupError(
@@ -883,9 +1024,66 @@ async function ensureSignedPrekey(deviceId: string, signingPrivateKey: Uint8Arra
   await uploadPrekeys(deviceId, [{ keyType: 'signed', publicKey, signature }]);
 }
 
+interface RetiredMlKemPrekey {
+  publicKey: string;
+  privateKey: string;
+}
+
+// Same reasoning as `loadRetiredSignedPrekeys`: the whole array (public
+// AND private halves) lives in secure storage, not just the private field.
+async function loadRetiredMlKemPrekeys(): Promise<RetiredMlKemPrekey[]> {
+  try {
+    const raw = await secureStorage.getItem(ML_KEM_RETIRED_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as RetiredMlKemPrekey[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Generates (or rotates) this device's ML-KEM-768 prekey (Stage B --
+ * see this file's "Post-quantum key agreement" header comment) and
+ * publishes it, signed by the same Ed25519 signing identity that signs
+ * the X25519 signed prekey, exactly as `verifyMlKemPrekey` verifies.
+ * Mirrors `ensureSignedPrekey` field-for-field: same rotation interval,
+ * same fail-closed "store locally before publishing" discipline (an
+ * orphaned published public key would be just as permanently unusable
+ * here as there), same bounded retired-generations retention for a
+ * handshake delayed past one rotation. */
+async function ensureMlKemPrekey(deviceId: string, signingPrivateKey: Uint8Array): Promise<void> {
+  const existingPublic = localStorage.getItem(ML_KEM_PUBLIC_KEY_STORAGE_KEY);
+  const existingPrivate = await secureStorage.getItem(ML_KEM_PRIVATE_KEY_STORAGE_KEY);
+  const createdAt = Number(localStorage.getItem(ML_KEM_CREATED_AT_STORAGE_KEY) ?? '0');
+  const isFresh = Boolean(existingPublic) && Boolean(existingPrivate) && Date.now() - createdAt < SIGNED_PREKEY_ROTATE_INTERVAL_MS;
+  if (isFresh) return;
+
+  const kp = generateMlKemKeypair();
+  const signature = b64(sodium.crypto_sign_detached(fromB64(kp.publicKey), signingPrivateKey));
+
+  try {
+    if (existingPublic && existingPrivate) {
+      const retired = [{ publicKey: existingPublic, privateKey: existingPrivate }, ...(await loadRetiredMlKemPrekeys())].slice(
+        0,
+        ML_KEM_RETIRED_KEEP
+      );
+      await secureStorage.setItem(ML_KEM_RETIRED_STORAGE_KEY, JSON.stringify(retired));
+    }
+    // Secret key into the vault before the (non-secret) public key/
+    // timestamp land in plain `localStorage` -- same ordering as
+    // `ensureSignedPrekey` above.
+    await secureStorage.setItem(ML_KEM_PRIVATE_KEY_STORAGE_KEY, kp.secretKey);
+    localStorage.setItem(ML_KEM_PUBLIC_KEY_STORAGE_KEY, kp.publicKey);
+    localStorage.setItem(ML_KEM_CREATED_AT_STORAGE_KEY, String(Date.now()));
+  } catch {
+    throw new DeviceSetupError(
+      "This device cannot store its ratchet ML-KEM prekey (local storage is unavailable, full, or disabled)."
+    );
+  }
+  await uploadPrekeys(deviceId, [{ keyType: 'ml_kem', publicKey: kp.publicKey, signature }]);
+}
+
 async function maintainOneTimePrekeys(deviceId: string): Promise<void> {
   const counts = await fetchPrekeyCounts(deviceId);
-  const localCount = loadOneTimePrekeys().length;
+  const localCount = (await loadOneTimePrekeys()).length;
   // Replenish when EITHER signal looks low, not just the server's count.
   // Under normal operation the two track each other closely (each
   // consumed key is removed from both sides -- see
@@ -925,9 +1123,9 @@ async function maintainOneTimePrekeys(deviceId: string): Promise<void> {
   // retry it after the fact. Fail closed instead: if the local write
   // fails, publish nothing this attempt -- the next low-water-mark check
   // retries the whole batch from scratch.
-  const merged = [...loadOneTimePrekeys(), ...newKeys];
+  const merged = [...(await loadOneTimePrekeys()), ...newKeys];
   const bounded = merged.length > MAX_LOCAL_ONE_TIME_PREKEYS ? merged.slice(merged.length - MAX_LOCAL_ONE_TIME_PREKEYS) : merged;
-  if (!tryStoreOneTimePrekeys(bounded)) return;
+  if (!(await tryStoreOneTimePrekeys(bounded))) return;
 
   await uploadPrekeys(deviceId, uploads);
 }
@@ -941,6 +1139,7 @@ export async function ensureRatchetReady(): Promise<void> {
   const { deviceId } = await ensureDeviceKeypair();
   const signing = await ensureSigningIdentity(deviceId);
   await ensureSignedPrekey(deviceId, fromB64(signing.privateKey));
+  await ensureMlKemPrekey(deviceId, fromB64(signing.privateKey));
   await maintainOneTimePrekeys(deviceId);
 }
 
@@ -979,6 +1178,15 @@ export interface RatchetIdentityBackup {
   signedPrekeyPrivateKey: string;
   signedPrekeyCreatedAt: string;
   oneTimePrekeys: StoredOneTimePrekey[];
+  /** This device's ML-KEM prekey (Stage B, see this file's "Post-quantum
+   * key agreement" header comment). Optional for backward compatibility
+   * with a backup created before this field existed -- a restore simply
+   * leaves the recovering device to generate and publish its own fresh
+   * ML-KEM prekey instead, same as any device running
+   * `ensureRatchetReady()` for the first time. */
+  mlKemPublicKey?: string;
+  mlKemPrivateKey?: string;
+  mlKemCreatedAt?: string;
 }
 
 /** Reads this browser's current ratchet signing identity + signed prekey
@@ -986,22 +1194,28 @@ export interface RatchetIdentityBackup {
  * Returns null if this device has never completed `ensureRatchetReady()`
  * -- nothing to export yet; callers should simply omit this material from
  * the backup rather than treat that as an error. */
-export function exportRatchetIdentityForBackup(): RatchetIdentityBackup | null {
+export async function exportRatchetIdentityForBackup(): Promise<RatchetIdentityBackup | null> {
   const signingPublicKey = localStorage.getItem(SIGNING_PUBLIC_KEY_STORAGE_KEY);
-  const signingPrivateKey = localStorage.getItem(SIGNING_PRIVATE_KEY_STORAGE_KEY);
+  const signingPrivateKey = await secureStorage.getItem(SIGNING_PRIVATE_KEY_STORAGE_KEY);
   const signedPrekeyPublicKey = localStorage.getItem(SIGNED_PREKEY_PUBLIC_KEY_STORAGE_KEY);
-  const signedPrekeyPrivateKey = localStorage.getItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY);
+  const signedPrekeyPrivateKey = await secureStorage.getItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY);
   const signedPrekeyCreatedAt = localStorage.getItem(SIGNED_PREKEY_CREATED_AT_STORAGE_KEY);
   if (!signingPublicKey || !signingPrivateKey || !signedPrekeyPublicKey || !signedPrekeyPrivateKey || !signedPrekeyCreatedAt) {
     return null;
   }
+  const mlKemPublicKey = localStorage.getItem(ML_KEM_PUBLIC_KEY_STORAGE_KEY);
+  const mlKemPrivateKey = await secureStorage.getItem(ML_KEM_PRIVATE_KEY_STORAGE_KEY);
+  const mlKemCreatedAt = localStorage.getItem(ML_KEM_CREATED_AT_STORAGE_KEY);
   return {
     signingPublicKey,
     signingPrivateKey,
     signedPrekeyPublicKey,
     signedPrekeyPrivateKey,
     signedPrekeyCreatedAt,
-    oneTimePrekeys: loadOneTimePrekeys(),
+    oneTimePrekeys: await loadOneTimePrekeys(),
+    ...(mlKemPublicKey && mlKemPrivateKey && mlKemCreatedAt
+      ? { mlKemPublicKey, mlKemPrivateKey, mlKemCreatedAt }
+      : {}),
   };
 }
 
@@ -1021,19 +1235,24 @@ export function exportRatchetIdentityForBackup(): RatchetIdentityBackup | null {
  * from backup. Best-effort, matching every other localStorage write in
  * this file: a failure here just means recovery falls back to today's
  * (non-matching, this-browser's-own) behavior, not a crash. */
-export function importRecoveredRatchetIdentity(material: RatchetIdentityBackup): void {
+export async function importRecoveredRatchetIdentity(material: RatchetIdentityBackup): Promise<void> {
   try {
+    await secureStorage.setItem(SIGNING_PRIVATE_KEY_STORAGE_KEY, material.signingPrivateKey);
     localStorage.setItem(SIGNING_PUBLIC_KEY_STORAGE_KEY, material.signingPublicKey);
-    localStorage.setItem(SIGNING_PRIVATE_KEY_STORAGE_KEY, material.signingPrivateKey);
+    await secureStorage.setItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY, material.signedPrekeyPrivateKey);
     localStorage.setItem(SIGNED_PREKEY_PUBLIC_KEY_STORAGE_KEY, material.signedPrekeyPublicKey);
-    localStorage.setItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY, material.signedPrekeyPrivateKey);
     localStorage.setItem(SIGNED_PREKEY_CREATED_AT_STORAGE_KEY, material.signedPrekeyCreatedAt);
+    if (material.mlKemPublicKey && material.mlKemPrivateKey && material.mlKemCreatedAt) {
+      await secureStorage.setItem(ML_KEM_PRIVATE_KEY_STORAGE_KEY, material.mlKemPrivateKey);
+      localStorage.setItem(ML_KEM_PUBLIC_KEY_STORAGE_KEY, material.mlKemPublicKey);
+      localStorage.setItem(ML_KEM_CREATED_AT_STORAGE_KEY, material.mlKemCreatedAt);
+    }
 
-    const existing = loadOneTimePrekeys();
+    const existing = await loadOneTimePrekeys();
     const existingKeys = new Set(existing.map((k) => k.publicKey));
     const merged = [...existing, ...material.oneTimePrekeys.filter((k) => !existingKeys.has(k.publicKey))];
     const bounded = merged.length > MAX_LOCAL_ONE_TIME_PREKEYS ? merged.slice(merged.length - MAX_LOCAL_ONE_TIME_PREKEYS) : merged;
-    storeOneTimePrekeys(bounded);
+    await storeOneTimePrekeys(bounded);
   } catch (err) {
     console.warn("Failed to import recovered ratchet identity material (falling back to this device's own):", err);
   }
@@ -1065,15 +1284,21 @@ function sessionStorageKey(peerDeviceId: string): string {
  * second account from inheriting this module's signing/prekey material
  * too. Safe to call even if `ensureRatchetReady()` was never run on this
  * browser (every removal is a no-op against a key that was never set). */
-export function forgetLocalRatchetIdentity(): void {
+export async function forgetLocalRatchetIdentity(): Promise<void> {
+  await secureStorage.removeItem(SIGNING_PRIVATE_KEY_STORAGE_KEY).catch(() => {
+    /* best-effort, same as every other local write in this module */
+  });
+  await secureStorage.removeItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY).catch(() => {});
+  await secureStorage.removeItem(SIGNED_PREKEY_RETIRED_STORAGE_KEY).catch(() => {});
+  await secureStorage.removeItem(ML_KEM_PRIVATE_KEY_STORAGE_KEY).catch(() => {});
+  await secureStorage.removeItem(ML_KEM_RETIRED_STORAGE_KEY).catch(() => {});
+  await secureStorage.removeItem(ONE_TIME_PREKEYS_STORAGE_KEY).catch(() => {});
   try {
     localStorage.removeItem(SIGNING_PUBLIC_KEY_STORAGE_KEY);
-    localStorage.removeItem(SIGNING_PRIVATE_KEY_STORAGE_KEY);
     localStorage.removeItem(SIGNED_PREKEY_PUBLIC_KEY_STORAGE_KEY);
-    localStorage.removeItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY);
     localStorage.removeItem(SIGNED_PREKEY_CREATED_AT_STORAGE_KEY);
-    localStorage.removeItem(SIGNED_PREKEY_RETIRED_STORAGE_KEY);
-    localStorage.removeItem(ONE_TIME_PREKEYS_STORAGE_KEY);
+    localStorage.removeItem(ML_KEM_PUBLIC_KEY_STORAGE_KEY);
+    localStorage.removeItem(ML_KEM_CREATED_AT_STORAGE_KEY);
     const sessionKeys: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);

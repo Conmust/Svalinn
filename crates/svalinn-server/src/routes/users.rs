@@ -937,11 +937,16 @@ pub(crate) async fn verify_totp_or_backup_code(db: &Database, user_id: Uuid, cod
 // inspect anything, and the passphrase itself and the derived symmetric key
 // never appear in any request this server handles.
 
-/// A few KB is generously more than enough for one passphrase-encrypted
-/// X25519 private key (32 raw bytes, base64'd, plus a small JSON envelope
-/// and libsodium's secretbox overhead) -- this is just a ceiling to reject
-/// abuse, not a realistic size.
-const MAX_KEY_BACKUP_BLOB_CHARS: usize = 8192;
+/// A generous ceiling to reject abuse, not a realistic size -- but it does
+/// need to cover the real worst case. The plaintext this wraps
+/// (`RatchetIdentityBackup` in `apps/desktop/src/lib/ratchet.ts`) is no
+/// longer just one X25519 keypair: it can carry up to
+/// `MAX_LOCAL_ONE_TIME_PREKEYS` (200) one-time prekey pairs, plus, since
+/// Stage B's hybrid handshake (see `docs/post-quantum-crypto-plan.md`),
+/// this device's ML-KEM-768 prekey -- a 1184-byte public key (~1579 base64
+/// chars) and a 2400-byte secret key (~3200 base64 chars). 32768 covers
+/// that combination plus JSON/secretbox overhead with real headroom.
+const MAX_KEY_BACKUP_BLOB_CHARS: usize = 32768;
 const MAX_KEY_BACKUP_SALT_CHARS: usize = 512;
 const MAX_KEY_BACKUP_KDF_PARAMS_CHARS: usize = 1024;
 

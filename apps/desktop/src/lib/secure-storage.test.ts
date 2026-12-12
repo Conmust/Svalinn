@@ -7,11 +7,14 @@
 // Tests for `secure-storage.ts`'s two paths: routing through Tauri's
 // `invoke` (the desktop/mobile build, backed by `src-tauri/src/
 // secure_storage.rs`'s Stronghold vault) and falling back to `localStorage`
-// (the plain web build, where there is no Tauri backend to invoke at all --
-// see that module's header comment). Each test gets a fresh module instance
-// (`vi.resetModules()`) since `detectTauri()`'s result is memoized at
-// module scope.
+// wrapped by `web-crypto-vault.ts` (the plain web build, where there is no
+// Tauri backend to invoke at all -- see that module's header comment).
+// Each test gets a fresh module instance (`vi.resetModules()`) since
+// `detectTauri()`'s result -- and `web-crypto-vault.ts`'s own memoized
+// vault key/availability state -- are memoized at module scope.
+import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { IDBFactory } from 'fake-indexeddb';
 
 class FakeLocalStorage {
   private store = new Map<string, string>();
@@ -33,6 +36,7 @@ function activate(storage: FakeLocalStorage): void {
 describe('secure-storage on the web build (no Tauri backend)', () => {
   beforeEach(() => {
     vi.resetModules();
+    (globalThis as unknown as { indexedDB: IDBFactory }).indexedDB = new IDBFactory();
     vi.doMock('@tauri-apps/api/core', () => ({
       // Mirrors `@tauri-apps/api/core`'s real behavior with no
       // `window.__TAURI_INTERNALS__` present: `invoke` is an async
@@ -43,14 +47,18 @@ describe('secure-storage on the web build (no Tauri backend)', () => {
     }));
   });
 
-  it('falls back to localStorage for get/set/remove', async () => {
+  it('falls back to localStorage for get/set/remove, wrapped via web-crypto-vault', async () => {
     const storage = new FakeLocalStorage();
     activate(storage);
     const secureStorage = await import('./secure-storage');
 
     expect(await secureStorage.getItem('k')).toBeNull();
     await secureStorage.setItem('k', 'v');
-    expect(storage.getItem('k')).toBe('v');
+    // The raw localStorage entry is never the plaintext -- that's the
+    // whole point of this module's web-build fallback no longer being
+    // CodeQL's `js/clear-text-storage-of-sensitive-data` flag.
+    expect(storage.getItem('k')).not.toBe('v');
+    expect(storage.getItem('k')).toMatch(/^svvault1:/);
     expect(await secureStorage.getItem('k')).toBe('v');
     await secureStorage.removeItem('k');
     expect(storage.getItem('k')).toBeNull();
@@ -61,6 +69,42 @@ describe('secure-storage on the web build (no Tauri backend)', () => {
     activate(new FakeLocalStorage());
     const secureStorage = await import('./secure-storage');
     await expect(secureStorage.removeItem('never-set')).resolves.toBeUndefined();
+  });
+
+  it('reads a pre-existing plaintext value as-is (an install from before this vault existed)', async () => {
+    // Its own key, distinct from every other test in this file: `getItem`'s
+    // self-heal write-back below is intentionally fire-and-forget, so an
+    // earlier test's still-in-flight upgrade could otherwise land on a
+    // LATER test's `localStorage` (reassigned by `activate()` each test,
+    // same global identifier) if both tests happened to share a key name.
+    const storage = new FakeLocalStorage();
+    storage.setItem('legacy-key-1', 'plain-old-value');
+    activate(storage);
+    const secureStorage = await import('./secure-storage');
+
+    expect(await secureStorage.getItem('legacy-key-1')).toBe('plain-old-value');
+  });
+
+  it('self-heals a legacy plaintext value into the wrapped format after being read', async () => {
+    const storage = new FakeLocalStorage();
+    storage.setItem('legacy-key-2', 'plain-old-value');
+    activate(storage);
+    const secureStorage = await import('./secure-storage');
+
+    expect(await secureStorage.getItem('legacy-key-2')).toBe('plain-old-value');
+    // The upgrade write is fire-and-forget (see `getItem`'s own comment), so
+    // poll (bounded) for it to land rather than assuming any fixed delay is
+    // long enough -- IndexedDB's own transaction-completion scheduling
+    // (plus, here, `fake-indexeddb`'s structured-clone handling of the
+    // `CryptoKey` involved) takes an unpredictable number of ticks under
+    // load, a bare timeout would be either flaky or needlessly slow.
+    for (let attempt = 0; attempt < 50 && storage.getItem('legacy-key-2') === 'plain-old-value'; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    expect(storage.getItem('legacy-key-2')).toMatch(/^svvault1:/);
+    // And it still reads back to the exact same plaintext afterward.
+    expect(await secureStorage.getItem('legacy-key-2')).toBe('plain-old-value');
   });
 });
 

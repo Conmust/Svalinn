@@ -22,10 +22,25 @@
 // convention for "test added to pin down one specific reported bug" sets)
 // rather than appended to `ratchet.test.ts`, which stays focused on
 // general round-trip correctness.
+//
+// `secure-storage.ts`'s web-build fallback now refuses to write a secret
+// unwrapped (see its own header comment) -- it writes through
+// `web-crypto-vault.ts`'s IndexedDB-backed vault instead of plain
+// `localStorage`, same as a real browser would. So each simulated device
+// needs its own fake IndexedDB too, paired with its own fake
+// `localStorage` -- see `ratchet.test.ts`'s header comment for the same
+// note, and `web-crypto-vault.test.ts`/`message-history.test.ts` for the
+// same `fake-indexeddb` approach.
+import 'fake-indexeddb/auto';
+import { IDBFactory } from 'fake-indexeddb';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 class FakeLocalStorage {
   private store = new Map<string, string>();
+  /** This device's IndexedDB, paired with its `localStorage` the same way
+   * a real device has exactly one of each -- see `activate` below, which
+   * sets both globals from this one object. */
+  readonly idb = new IDBFactory();
   getItem(key: string): string | null {
     return this.store.has(key) ? (this.store.get(key) as string) : null;
   }
@@ -42,6 +57,8 @@ interface FakeServerDevice {
   identitySigningPublicKey?: string;
   signedPrekeyPublicKey?: string;
   signedPrekeySignature?: string;
+  mlKemPublicKey?: string;
+  mlKemPublicKeySignature?: string;
   oneTimePrekeys: Map<string, boolean>;
 }
 interface FakeSessionBackup {
@@ -117,7 +134,7 @@ vi.mock('./devices', async () => {
 
   async function uploadPrekeys(
     deviceId: string,
-    prekeys: { keyType: 'signed' | 'one_time'; publicKey: string; signature?: string }[]
+    prekeys: { keyType: 'signed' | 'ml_kem' | 'one_time'; publicKey: string; signature?: string }[]
   ): Promise<void> {
     const dev = fakeServer.devices.get(deviceId);
     if (!dev) throw new Error('unknown device in fake server');
@@ -125,6 +142,9 @@ vi.mock('./devices', async () => {
       if (pk.keyType === 'signed') {
         dev.signedPrekeyPublicKey = pk.publicKey;
         dev.signedPrekeySignature = pk.signature;
+      } else if (pk.keyType === 'ml_kem') {
+        dev.mlKemPublicKey = pk.publicKey;
+        dev.mlKemPublicKeySignature = pk.signature;
       } else {
         dev.oneTimePrekeys.set(pk.publicKey, false);
       }
@@ -160,6 +180,8 @@ vi.mock('./devices', async () => {
       signedPrekeySignature: dev.signedPrekeySignature as string,
       oneTimePrekeyId: oneTimePrekeyPublicKey ? `otpk-${oneTimePrekeyPublicKey}` : null,
       oneTimePrekeyPublicKey,
+      mlKemPublicKey: dev.mlKemPublicKey ?? null,
+      mlKemPublicKeySignature: dev.mlKemPublicKeySignature ?? null,
     };
   }
 
@@ -243,6 +265,7 @@ interface DeviceHarness {
 
 function activate(device: Pick<DeviceHarness, 'storage'>): void {
   (globalThis as unknown as { localStorage: FakeLocalStorage }).localStorage = device.storage;
+  (globalThis as unknown as { indexedDB: IDBFactory }).indexedDB = device.storage.idb;
 }
 
 async function on<T>(device: DeviceHarness, fn: (mods: Pick<DeviceHarness, 'ratchet' | 'crypto'>) => Promise<T>): Promise<T> {
@@ -254,6 +277,7 @@ async function createDeviceHarness(): Promise<DeviceHarness> {
   vi.resetModules();
   const storage = new FakeLocalStorage();
   (globalThis as unknown as { localStorage: FakeLocalStorage }).localStorage = storage;
+  (globalThis as unknown as { indexedDB: IDBFactory }).indexedDB = storage.idb;
   const ratchet = await import('./ratchet');
   const crypto = await import('./crypto');
   const { deviceId } = await crypto.ensureDeviceKeypair();
@@ -773,7 +797,17 @@ describe('Ratchet regressions (reported by external review)', () => {
       // count alone would say there's nothing to do.
       await bob.ratchet.ensureRatchetReady();
 
-      const localRaw = bob.storage.getItem('svalinn_ratchet_one_time_prekeys');
+      // Read back through `secure-storage.ts` itself, not `bob.storage`
+      // directly -- the raw `localStorage` entry is now
+      // `web-crypto-vault.ts`-wrapped ciphertext, not the plaintext JSON
+      // array (see `secure-storage.ts`'s header comment), so only
+      // `getItem`'s own unwrap gives back something `JSON.parse` can read.
+      // `vi.resetModules()` hasn't run since `activate(bob)` above, so this
+      // resolves to the SAME already-imported instance `bob.ratchet`
+      // itself uses internally, with the right device's `localStorage`/
+      // `indexedDB` globals already active.
+      const secureStorage = await import('./secure-storage');
+      const localRaw = await secureStorage.getItem('svalinn_ratchet_one_time_prekeys');
       expect(localRaw).not.toBeNull();
       const localKeys = JSON.parse(localRaw as string) as unknown[];
       expect(localKeys.length).toBeGreaterThan(0);
