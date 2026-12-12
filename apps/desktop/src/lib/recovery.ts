@@ -74,7 +74,7 @@ async function forgetStaleIdentityFromPreviousAccount(): Promise<void> {
   const currentUserId = getCurrentUser()?.id ?? null;
   if (!owner || !currentUserId || owner === currentUserId) return;
   await forgetLocalDeviceIdentity();
-  forgetLocalRatchetIdentity();
+  await forgetLocalRatchetIdentity();
   clearMessageHistoryCache().catch((e) =>
     console.warn('Failed to clear the previous account\'s local message cache on this shared device:', e)
   );
@@ -218,7 +218,7 @@ export async function createOrReplaceKeyBackup(
   // of its own signing identity / signed prekey ever being generated, and
   // silently ship with no ratchet material to restore later.
   await ensureRatchetReady();
-  const ratchetIdentity = exportRatchetIdentityForBackup();
+  const ratchetIdentity = await exportRatchetIdentityForBackup();
   const payload: BackupPayload = { privateKey, publicKey, deviceId, ...(ratchetIdentity ? { ratchetIdentity } : {}) };
   const nonce = sodium.randombytes_buf(sodium.crypto_secretbox_NONCEBYTES);
   const ciphertext = sodium.crypto_secretbox_easy(sodium.from_string(JSON.stringify(payload)), nonce, key);
@@ -374,7 +374,7 @@ export async function restoreFromBackup(passphrase: string): Promise<DeviceKeypa
   // can trigger `ensureRatchetReady()` -- see `importRecoveredRatchetIdentity`'s
   // own comment for why ordering matters here.
   if (recovered.ratchetIdentity) {
-    importRecoveredRatchetIdentity(recovered.ratchetIdentity);
+    await importRecoveredRatchetIdentity(recovered.ratchetIdentity);
   }
   return keypair;
 }

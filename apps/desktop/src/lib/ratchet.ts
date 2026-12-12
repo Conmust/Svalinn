@@ -56,6 +56,7 @@ import {
   type ConsumedSkippedKey,
 } from './devices';
 import { generateMlKemKeypair, encapsulate, decapsulate } from './pqc';
+import * as secureStorage from './secure-storage';
 
 export { RatchetNotSupportedError };
 
@@ -737,7 +738,7 @@ async function bootstrapSessionAsInitiator(peerDeviceId: string): Promise<Ratche
  * keys have to be kept locally rather than only published. */
 async function establishSessionAsResponder(peerDeviceId: string, initial: InitialHandshakeFields): Promise<RatchetState> {
   const currentSignedPrekeyPublic = localStorage.getItem(SIGNED_PREKEY_PUBLIC_KEY_STORAGE_KEY);
-  const currentSignedPrekeyPrivate = localStorage.getItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY);
+  const currentSignedPrekeyPrivate = await secureStorage.getItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY);
 
   // The sender's handshake may have been bootstrapped against a signed
   // prekey we've since rotated out (fetched before rotation, delivered
@@ -751,7 +752,7 @@ async function establishSessionAsResponder(peerDeviceId: string, initial: Initia
   let signedPrekeyPublic: string | null = currentSignedPrekeyPublic;
   let signedPrekeyPrivate: string | null = currentSignedPrekeyPrivate;
   if (initial.usedSignedPrekeyPublicKey && initial.usedSignedPrekeyPublicKey !== currentSignedPrekeyPublic) {
-    const retiredMatch = loadRetiredSignedPrekeys().find((r) => r.publicKey === initial.usedSignedPrekeyPublicKey);
+    const retiredMatch = (await loadRetiredSignedPrekeys()).find((r) => r.publicKey === initial.usedSignedPrekeyPublicKey);
     if (retiredMatch) {
       signedPrekeyPublic = retiredMatch.publicKey;
       signedPrekeyPrivate = retiredMatch.privateKey;
@@ -762,7 +763,7 @@ async function establishSessionAsResponder(peerDeviceId: string, initial: Initia
   }
 
   const oneTimePrekeyPrivate = initial.usedOneTimePrekeyPublicKey
-    ? findAndConsumeLocalOneTimePrekey(initial.usedOneTimePrekeyPublicKey)
+    ? await findAndConsumeLocalOneTimePrekey(initial.usedOneTimePrekeyPublicKey)
     : null;
   if (initial.usedOneTimePrekeyPublicKey && !oneTimePrekeyPrivate) {
     // Evicted locally (see `maintainOneTimePrekeys`'s bounded FIFO) or
@@ -803,9 +804,9 @@ async function establishSessionAsResponder(peerDeviceId: string, initial: Initia
   if (initial.usedMlKemPublicKey && initial.mlKemCipherText) {
     let mlKemPrivate: string | null = null;
     if (initial.usedMlKemPublicKey === localStorage.getItem(ML_KEM_PUBLIC_KEY_STORAGE_KEY)) {
-      mlKemPrivate = localStorage.getItem(ML_KEM_PRIVATE_KEY_STORAGE_KEY);
+      mlKemPrivate = await secureStorage.getItem(ML_KEM_PRIVATE_KEY_STORAGE_KEY);
     } else {
-      const retiredMatch = loadRetiredMlKemPrekeys().find((r) => r.publicKey === initial.usedMlKemPublicKey);
+      const retiredMatch = (await loadRetiredMlKemPrekeys()).find((r) => r.publicKey === initial.usedMlKemPublicKey);
       mlKemPrivate = retiredMatch ? retiredMatch.privateKey : null;
     }
     if (!mlKemPrivate) {
@@ -875,9 +876,16 @@ interface StoredOneTimePrekey {
   privateKey: string;
 }
 
-function loadOneTimePrekeys(): StoredOneTimePrekey[] {
+// Each entry is `{ publicKey, privateKey }` -- the private half is exactly
+// the key material `secure-storage.ts` exists to keep out of plain
+// `localStorage` (see that module's header comment), so the WHOLE array
+// lives there rather than splitting one entry's two fields across two
+// stores. The public halves being alongside their private ones in the
+// same vault costs nothing -- they're not secret on their own, there's
+// just no benefit to a separate store for them.
+async function loadOneTimePrekeys(): Promise<StoredOneTimePrekey[]> {
   try {
-    const raw = localStorage.getItem(ONE_TIME_PREKEYS_STORAGE_KEY);
+    const raw = await secureStorage.getItem(ONE_TIME_PREKEYS_STORAGE_KEY);
     return raw ? (JSON.parse(raw) as StoredOneTimePrekey[]) : [];
   } catch {
     return [];
@@ -889,34 +897,34 @@ function loadOneTimePrekeys(): StoredOneTimePrekey[] {
  * one-time prekeys to the server unless their private keys are actually
  * saved locally first (see its own comment). Every other call site treats
  * this as fire-and-forget, same as before -- see `storeOneTimePrekeys`. */
-function tryStoreOneTimePrekeys(keys: StoredOneTimePrekey[]): boolean {
+async function tryStoreOneTimePrekeys(keys: StoredOneTimePrekey[]): Promise<boolean> {
   try {
-    localStorage.setItem(ONE_TIME_PREKEYS_STORAGE_KEY, JSON.stringify(keys));
+    await secureStorage.setItem(ONE_TIME_PREKEYS_STORAGE_KEY, JSON.stringify(keys));
     return true;
   } catch {
     return false;
   }
 }
 
-function storeOneTimePrekeys(keys: StoredOneTimePrekey[]): void {
+async function storeOneTimePrekeys(keys: StoredOneTimePrekey[]): Promise<void> {
   // Best-effort -- see crypto.ts's `checkStorageAvailable` precedent; a
   // broken store here just means fewer one-time prekeys available
   // locally, not a correctness problem (X3DH degrades gracefully).
-  tryStoreOneTimePrekeys(keys);
+  await tryStoreOneTimePrekeys(keys);
 }
 
-function findAndConsumeLocalOneTimePrekey(publicKey: string): Uint8Array | null {
-  const keys = loadOneTimePrekeys();
+async function findAndConsumeLocalOneTimePrekey(publicKey: string): Promise<Uint8Array | null> {
+  const keys = await loadOneTimePrekeys();
   const idx = keys.findIndex((k) => k.publicKey === publicKey);
   if (idx === -1) return null;
   const [found] = keys.splice(idx, 1);
-  storeOneTimePrekeys(keys);
+  await storeOneTimePrekeys(keys);
   return fromB64(found.privateKey);
 }
 
 async function ensureSigningIdentity(deviceId: string): Promise<{ publicKey: string; privateKey: string }> {
   const existingPublic = localStorage.getItem(SIGNING_PUBLIC_KEY_STORAGE_KEY);
-  const existingPrivate = localStorage.getItem(SIGNING_PRIVATE_KEY_STORAGE_KEY);
+  const existingPrivate = await secureStorage.getItem(SIGNING_PRIVATE_KEY_STORAGE_KEY);
   if (existingPublic && existingPrivate) return { publicKey: existingPublic, privateKey: existingPrivate };
 
   const kp = sodium.crypto_sign_keypair();
@@ -935,8 +943,12 @@ async function ensureSigningIdentity(deviceId: string): Promise<{ publicKey: str
   // closed here means a storage failure throws before anything is
   // published, so a retry starts clean instead of orphaning the key.
   try {
+    // Private half first, into `secure-storage.ts`'s vault (see that
+    // module's header comment), same ordering discipline as `crypto.ts`'s
+    // `ensureDeviceKeypair`: a vault write failure must not leave a public
+    // key in plain `localStorage` with no private half behind it.
+    await secureStorage.setItem(SIGNING_PRIVATE_KEY_STORAGE_KEY, privateKey);
     localStorage.setItem(SIGNING_PUBLIC_KEY_STORAGE_KEY, publicKey);
-    localStorage.setItem(SIGNING_PRIVATE_KEY_STORAGE_KEY, privateKey);
   } catch {
     throw new DeviceSetupError(
       "This device cannot store its ratchet signing key (local storage is unavailable, full, or disabled)."
@@ -951,9 +963,12 @@ interface RetiredSignedPrekey {
   privateKey: string;
 }
 
-function loadRetiredSignedPrekeys(): RetiredSignedPrekey[] {
+// Stored as `{ publicKey, privateKey }` pairs -- see `loadOneTimePrekeys`'s
+// doc comment just above for why the whole array lives in secure storage
+// rather than splitting each entry's two fields across two stores.
+async function loadRetiredSignedPrekeys(): Promise<RetiredSignedPrekey[]> {
   try {
-    const raw = localStorage.getItem(SIGNED_PREKEY_RETIRED_STORAGE_KEY);
+    const raw = await secureStorage.getItem(SIGNED_PREKEY_RETIRED_STORAGE_KEY);
     return raw ? (JSON.parse(raw) as RetiredSignedPrekey[]) : [];
   } catch {
     return [];
@@ -962,7 +977,7 @@ function loadRetiredSignedPrekeys(): RetiredSignedPrekey[] {
 
 async function ensureSignedPrekey(deviceId: string, signingPrivateKey: Uint8Array): Promise<void> {
   const existingPublic = localStorage.getItem(SIGNED_PREKEY_PUBLIC_KEY_STORAGE_KEY);
-  const existingPrivate = localStorage.getItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY);
+  const existingPrivate = await secureStorage.getItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY);
   const createdAt = Number(localStorage.getItem(SIGNED_PREKEY_CREATED_AT_STORAGE_KEY) ?? '0');
   const isFresh = Boolean(existingPublic) && Boolean(existingPrivate) && Date.now() - createdAt < SIGNED_PREKEY_ROTATE_INTERVAL_MS;
   if (isFresh) return;
@@ -989,14 +1004,17 @@ async function ensureSignedPrekey(deviceId: string, signingPrivateKey: Uint8Arra
       // possibly more than one rotation ago, for a slow or offline peer --
       // can still be answered instead of silently failing the moment the
       // server starts advertising a different one.
-      const retired = [{ publicKey: existingPublic, privateKey: existingPrivate }, ...loadRetiredSignedPrekeys()].slice(
+      const retired = [{ publicKey: existingPublic, privateKey: existingPrivate }, ...(await loadRetiredSignedPrekeys())].slice(
         0,
         SIGNED_PREKEY_RETIRED_KEEP
       );
-      localStorage.setItem(SIGNED_PREKEY_RETIRED_STORAGE_KEY, JSON.stringify(retired));
+      await secureStorage.setItem(SIGNED_PREKEY_RETIRED_STORAGE_KEY, JSON.stringify(retired));
     }
+    // Private half into the vault before the (non-secret) public key/
+    // timestamp land in plain `localStorage` -- same ordering as
+    // `ensureSigningIdentity` above.
+    await secureStorage.setItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY, privateKey);
     localStorage.setItem(SIGNED_PREKEY_PUBLIC_KEY_STORAGE_KEY, publicKey);
-    localStorage.setItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY, privateKey);
     localStorage.setItem(SIGNED_PREKEY_CREATED_AT_STORAGE_KEY, String(Date.now()));
   } catch {
     throw new DeviceSetupError(
@@ -1011,9 +1029,11 @@ interface RetiredMlKemPrekey {
   privateKey: string;
 }
 
-function loadRetiredMlKemPrekeys(): RetiredMlKemPrekey[] {
+// Same reasoning as `loadRetiredSignedPrekeys`: the whole array (public
+// AND private halves) lives in secure storage, not just the private field.
+async function loadRetiredMlKemPrekeys(): Promise<RetiredMlKemPrekey[]> {
   try {
-    const raw = localStorage.getItem(ML_KEM_RETIRED_STORAGE_KEY);
+    const raw = await secureStorage.getItem(ML_KEM_RETIRED_STORAGE_KEY);
     return raw ? (JSON.parse(raw) as RetiredMlKemPrekey[]) : [];
   } catch {
     return [];
@@ -1031,7 +1051,7 @@ function loadRetiredMlKemPrekeys(): RetiredMlKemPrekey[] {
  * handshake delayed past one rotation. */
 async function ensureMlKemPrekey(deviceId: string, signingPrivateKey: Uint8Array): Promise<void> {
   const existingPublic = localStorage.getItem(ML_KEM_PUBLIC_KEY_STORAGE_KEY);
-  const existingPrivate = localStorage.getItem(ML_KEM_PRIVATE_KEY_STORAGE_KEY);
+  const existingPrivate = await secureStorage.getItem(ML_KEM_PRIVATE_KEY_STORAGE_KEY);
   const createdAt = Number(localStorage.getItem(ML_KEM_CREATED_AT_STORAGE_KEY) ?? '0');
   const isFresh = Boolean(existingPublic) && Boolean(existingPrivate) && Date.now() - createdAt < SIGNED_PREKEY_ROTATE_INTERVAL_MS;
   if (isFresh) return;
@@ -1041,14 +1061,17 @@ async function ensureMlKemPrekey(deviceId: string, signingPrivateKey: Uint8Array
 
   try {
     if (existingPublic && existingPrivate) {
-      const retired = [{ publicKey: existingPublic, privateKey: existingPrivate }, ...loadRetiredMlKemPrekeys()].slice(
+      const retired = [{ publicKey: existingPublic, privateKey: existingPrivate }, ...(await loadRetiredMlKemPrekeys())].slice(
         0,
         ML_KEM_RETIRED_KEEP
       );
-      localStorage.setItem(ML_KEM_RETIRED_STORAGE_KEY, JSON.stringify(retired));
+      await secureStorage.setItem(ML_KEM_RETIRED_STORAGE_KEY, JSON.stringify(retired));
     }
+    // Secret key into the vault before the (non-secret) public key/
+    // timestamp land in plain `localStorage` -- same ordering as
+    // `ensureSignedPrekey` above.
+    await secureStorage.setItem(ML_KEM_PRIVATE_KEY_STORAGE_KEY, kp.secretKey);
     localStorage.setItem(ML_KEM_PUBLIC_KEY_STORAGE_KEY, kp.publicKey);
-    localStorage.setItem(ML_KEM_PRIVATE_KEY_STORAGE_KEY, kp.secretKey);
     localStorage.setItem(ML_KEM_CREATED_AT_STORAGE_KEY, String(Date.now()));
   } catch {
     throw new DeviceSetupError(
@@ -1060,7 +1083,7 @@ async function ensureMlKemPrekey(deviceId: string, signingPrivateKey: Uint8Array
 
 async function maintainOneTimePrekeys(deviceId: string): Promise<void> {
   const counts = await fetchPrekeyCounts(deviceId);
-  const localCount = loadOneTimePrekeys().length;
+  const localCount = (await loadOneTimePrekeys()).length;
   // Replenish when EITHER signal looks low, not just the server's count.
   // Under normal operation the two track each other closely (each
   // consumed key is removed from both sides -- see
@@ -1100,9 +1123,9 @@ async function maintainOneTimePrekeys(deviceId: string): Promise<void> {
   // retry it after the fact. Fail closed instead: if the local write
   // fails, publish nothing this attempt -- the next low-water-mark check
   // retries the whole batch from scratch.
-  const merged = [...loadOneTimePrekeys(), ...newKeys];
+  const merged = [...(await loadOneTimePrekeys()), ...newKeys];
   const bounded = merged.length > MAX_LOCAL_ONE_TIME_PREKEYS ? merged.slice(merged.length - MAX_LOCAL_ONE_TIME_PREKEYS) : merged;
-  if (!tryStoreOneTimePrekeys(bounded)) return;
+  if (!(await tryStoreOneTimePrekeys(bounded))) return;
 
   await uploadPrekeys(deviceId, uploads);
 }
@@ -1171,17 +1194,17 @@ export interface RatchetIdentityBackup {
  * Returns null if this device has never completed `ensureRatchetReady()`
  * -- nothing to export yet; callers should simply omit this material from
  * the backup rather than treat that as an error. */
-export function exportRatchetIdentityForBackup(): RatchetIdentityBackup | null {
+export async function exportRatchetIdentityForBackup(): Promise<RatchetIdentityBackup | null> {
   const signingPublicKey = localStorage.getItem(SIGNING_PUBLIC_KEY_STORAGE_KEY);
-  const signingPrivateKey = localStorage.getItem(SIGNING_PRIVATE_KEY_STORAGE_KEY);
+  const signingPrivateKey = await secureStorage.getItem(SIGNING_PRIVATE_KEY_STORAGE_KEY);
   const signedPrekeyPublicKey = localStorage.getItem(SIGNED_PREKEY_PUBLIC_KEY_STORAGE_KEY);
-  const signedPrekeyPrivateKey = localStorage.getItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY);
+  const signedPrekeyPrivateKey = await secureStorage.getItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY);
   const signedPrekeyCreatedAt = localStorage.getItem(SIGNED_PREKEY_CREATED_AT_STORAGE_KEY);
   if (!signingPublicKey || !signingPrivateKey || !signedPrekeyPublicKey || !signedPrekeyPrivateKey || !signedPrekeyCreatedAt) {
     return null;
   }
   const mlKemPublicKey = localStorage.getItem(ML_KEM_PUBLIC_KEY_STORAGE_KEY);
-  const mlKemPrivateKey = localStorage.getItem(ML_KEM_PRIVATE_KEY_STORAGE_KEY);
+  const mlKemPrivateKey = await secureStorage.getItem(ML_KEM_PRIVATE_KEY_STORAGE_KEY);
   const mlKemCreatedAt = localStorage.getItem(ML_KEM_CREATED_AT_STORAGE_KEY);
   return {
     signingPublicKey,
@@ -1189,7 +1212,7 @@ export function exportRatchetIdentityForBackup(): RatchetIdentityBackup | null {
     signedPrekeyPublicKey,
     signedPrekeyPrivateKey,
     signedPrekeyCreatedAt,
-    oneTimePrekeys: loadOneTimePrekeys(),
+    oneTimePrekeys: await loadOneTimePrekeys(),
     ...(mlKemPublicKey && mlKemPrivateKey && mlKemCreatedAt
       ? { mlKemPublicKey, mlKemPrivateKey, mlKemCreatedAt }
       : {}),
@@ -1212,24 +1235,24 @@ export function exportRatchetIdentityForBackup(): RatchetIdentityBackup | null {
  * from backup. Best-effort, matching every other localStorage write in
  * this file: a failure here just means recovery falls back to today's
  * (non-matching, this-browser's-own) behavior, not a crash. */
-export function importRecoveredRatchetIdentity(material: RatchetIdentityBackup): void {
+export async function importRecoveredRatchetIdentity(material: RatchetIdentityBackup): Promise<void> {
   try {
+    await secureStorage.setItem(SIGNING_PRIVATE_KEY_STORAGE_KEY, material.signingPrivateKey);
     localStorage.setItem(SIGNING_PUBLIC_KEY_STORAGE_KEY, material.signingPublicKey);
-    localStorage.setItem(SIGNING_PRIVATE_KEY_STORAGE_KEY, material.signingPrivateKey);
+    await secureStorage.setItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY, material.signedPrekeyPrivateKey);
     localStorage.setItem(SIGNED_PREKEY_PUBLIC_KEY_STORAGE_KEY, material.signedPrekeyPublicKey);
-    localStorage.setItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY, material.signedPrekeyPrivateKey);
     localStorage.setItem(SIGNED_PREKEY_CREATED_AT_STORAGE_KEY, material.signedPrekeyCreatedAt);
     if (material.mlKemPublicKey && material.mlKemPrivateKey && material.mlKemCreatedAt) {
+      await secureStorage.setItem(ML_KEM_PRIVATE_KEY_STORAGE_KEY, material.mlKemPrivateKey);
       localStorage.setItem(ML_KEM_PUBLIC_KEY_STORAGE_KEY, material.mlKemPublicKey);
-      localStorage.setItem(ML_KEM_PRIVATE_KEY_STORAGE_KEY, material.mlKemPrivateKey);
       localStorage.setItem(ML_KEM_CREATED_AT_STORAGE_KEY, material.mlKemCreatedAt);
     }
 
-    const existing = loadOneTimePrekeys();
+    const existing = await loadOneTimePrekeys();
     const existingKeys = new Set(existing.map((k) => k.publicKey));
     const merged = [...existing, ...material.oneTimePrekeys.filter((k) => !existingKeys.has(k.publicKey))];
     const bounded = merged.length > MAX_LOCAL_ONE_TIME_PREKEYS ? merged.slice(merged.length - MAX_LOCAL_ONE_TIME_PREKEYS) : merged;
-    storeOneTimePrekeys(bounded);
+    await storeOneTimePrekeys(bounded);
   } catch (err) {
     console.warn("Failed to import recovered ratchet identity material (falling back to this device's own):", err);
   }
@@ -1261,19 +1284,21 @@ function sessionStorageKey(peerDeviceId: string): string {
  * second account from inheriting this module's signing/prekey material
  * too. Safe to call even if `ensureRatchetReady()` was never run on this
  * browser (every removal is a no-op against a key that was never set). */
-export function forgetLocalRatchetIdentity(): void {
+export async function forgetLocalRatchetIdentity(): Promise<void> {
+  await secureStorage.removeItem(SIGNING_PRIVATE_KEY_STORAGE_KEY).catch(() => {
+    /* best-effort, same as every other local write in this module */
+  });
+  await secureStorage.removeItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY).catch(() => {});
+  await secureStorage.removeItem(SIGNED_PREKEY_RETIRED_STORAGE_KEY).catch(() => {});
+  await secureStorage.removeItem(ML_KEM_PRIVATE_KEY_STORAGE_KEY).catch(() => {});
+  await secureStorage.removeItem(ML_KEM_RETIRED_STORAGE_KEY).catch(() => {});
+  await secureStorage.removeItem(ONE_TIME_PREKEYS_STORAGE_KEY).catch(() => {});
   try {
     localStorage.removeItem(SIGNING_PUBLIC_KEY_STORAGE_KEY);
-    localStorage.removeItem(SIGNING_PRIVATE_KEY_STORAGE_KEY);
     localStorage.removeItem(SIGNED_PREKEY_PUBLIC_KEY_STORAGE_KEY);
-    localStorage.removeItem(SIGNED_PREKEY_PRIVATE_KEY_STORAGE_KEY);
     localStorage.removeItem(SIGNED_PREKEY_CREATED_AT_STORAGE_KEY);
-    localStorage.removeItem(SIGNED_PREKEY_RETIRED_STORAGE_KEY);
     localStorage.removeItem(ML_KEM_PUBLIC_KEY_STORAGE_KEY);
-    localStorage.removeItem(ML_KEM_PRIVATE_KEY_STORAGE_KEY);
     localStorage.removeItem(ML_KEM_CREATED_AT_STORAGE_KEY);
-    localStorage.removeItem(ML_KEM_RETIRED_STORAGE_KEY);
-    localStorage.removeItem(ONE_TIME_PREKEYS_STORAGE_KEY);
     const sessionKeys: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);

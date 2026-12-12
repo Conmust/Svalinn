@@ -61,7 +61,7 @@ describe('forgetLocalRatchetIdentity', () => {
     storage.setItem('svalinn_e2ee_public_key', 'unrelated-keep-me');
 
     const { forgetLocalRatchetIdentity } = await import('./ratchet');
-    forgetLocalRatchetIdentity();
+    await forgetLocalRatchetIdentity();
 
     expect(storage.getItem('svalinn_ratchet_signing_public_key')).toBeNull();
     expect(storage.getItem('svalinn_ratchet_signing_private_key')).toBeNull();
@@ -81,6 +81,6 @@ describe('forgetLocalRatchetIdentity', () => {
     const storage = new FakeLocalStorage();
     activate(storage);
     const { forgetLocalRatchetIdentity } = await import('./ratchet');
-    expect(() => forgetLocalRatchetIdentity()).not.toThrow();
+    await expect(forgetLocalRatchetIdentity()).resolves.not.toThrow();
   });
 });
