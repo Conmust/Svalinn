@@ -55,7 +55,7 @@ vi.mock('../lib/crypto', () => {
   class CryptoLibraryError extends Error {}
   class DeviceSetupError extends Error {}
   return {
-    encryptForRecipient: vi.fn(),
+    encryptForRecipient: vi.fn(() => ({ ciphertext: 'fake-ciphertext', nonce: 'fake-nonce' })),
     decryptFromSender: vi.fn(),
     encryptFileForFanout: vi.fn(),
     wrapFileKey: vi.fn(),
@@ -79,7 +79,11 @@ vi.mock('../lib/ratchet', () => {
 });
 
 vi.mock('../lib/devices', () => ({
-  fetchChannelMemberDevices: vi.fn(async () => []),
+  // Always includes this device, like the real server: a channel message
+  // can't be sent to an empty device list.
+  fetchChannelMemberDevices: vi.fn(async () => [
+    { device_id: 'device-1', user_id: 'me', public_key: 'fake-public-key', device_label: 'test', is_me: true },
+  ]),
 }));
 
 vi.mock('../lib/members', () => ({
