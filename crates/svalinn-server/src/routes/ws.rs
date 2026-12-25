@@ -11,7 +11,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
 use crate::db::Database;
@@ -86,10 +86,15 @@ pub async fn websocket_handler(
         }
     };
 
-    // 2. Upgrade first, then check access, so a refusal can be sent as a close
+    // 2. Start collecting events before the client sees the connection open.
+    //    They wait here until access has been checked. Subscribing any later
+    //    would lose whatever is sent while the checks below are running.
+    let broadcast_rx = db.message_tx.subscribe();
+
+    // 3. Upgrade first, then check access, so a refusal can be sent as a close
     //    code the app understands (browsers can't see an HTTP refusal here).
     ws.on_upgrade(move |socket| async move {
-        handle_socket_connection(socket, claims.sub, claims.sid, db).await;
+        handle_socket_connection(socket, claims.sub, claims.sid, db, broadcast_rx).await;
     })
 }
 
@@ -104,6 +109,7 @@ async fn handle_socket_connection(
     user_id: Uuid,
     session_id: Option<Uuid>,
     db: Database,
+    mut broadcast_rx: broadcast::Receiver<BroadcastMessage>,
 ) {
     let (mut sender, mut receiver) = socket.split();
 
@@ -133,7 +139,6 @@ async fn handle_socket_connection(
     });
 
     // Forward broadcast events. Events tied to a server only go to its members.
-    let mut broadcast_rx = db.message_tx.subscribe();
     let pool = db.pool.clone();
     let broadcast_tx = tx.clone();
     let broadcast_task = tokio::spawn(async move {
@@ -141,8 +146,8 @@ async fn handle_socket_connection(
             let broadcast_msg = match broadcast_rx.recv().await {
                 Ok(msg) => msg,
                 // Slow client fell behind: skip the missed events, keep going.
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
             };
 
             if let Some(target) = broadcast_msg.to_user {

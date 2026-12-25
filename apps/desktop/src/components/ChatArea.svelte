@@ -40,6 +40,7 @@
   import { getCachedChannelMessages, cacheChannelMessages, deleteCachedChannelMessage, type CachedMessage } from '../lib/message-cache';
   import { fetchServerMembers, type Member } from '../lib/members';
   import { extractMentionedUsernames } from '../lib/mentions';
+  import { mergeLatestPage } from '../lib/latest-messages';
   import { notifyTypingInChannel, TypingTracker } from '../lib/typing';
   import { notifyNewMessage } from '../lib/notifications';
 
@@ -892,6 +893,9 @@
       void notifyNewMessage(name, data.content);
     } else if (data.is_encrypted) {
       pendingNotifyIds.add(data.id);
+      // Assigned so the check below runs even if history already showed and
+      // decrypted this message, in which case no decryption is left to trigger it.
+      pendingNotifyIds = pendingNotifyIds;
     }
   }
 
@@ -914,6 +918,7 @@
   }
 
   function onMessageDeleted(data: { message_id: string }) {
+    deletedIds.add(data.message_id);
     rawMessages = rawMessages.filter(m => m.id !== data.message_id);
     if (pinnedMessages) pinnedMessages = pinnedMessages.filter(m => m.id !== data.message_id);
     void deleteCachedChannelMessage(data.message_id);
@@ -940,6 +945,7 @@
   // WebSocket broadcast, so skip ids we already have.
   function addMessage(message: Message) {
     if (rawMessages.some(m => m.id === message.id)) return;
+    arrivedIds.add(message.id);
     rawMessages = [...rawMessages, message];
   }
 
@@ -949,6 +955,7 @@
   }
 
   onMount(() => {
+    wsClient.on('connected', onConnected);
     wsClient.connect();
     wsClient.on('new_message', onNewMessage);
     wsClient.on('message_deleted', onMessageDeleted);
@@ -958,6 +965,7 @@
   });
 
   onDestroy(() => {
+    wsClient.off('connected', onConnected);
     wsClient.off('new_message', onNewMessage);
     wsClient.off('message_deleted', onMessageDeleted);
     wsClient.off('message_updated', onMessageUpdated);
@@ -983,14 +991,16 @@
   async function loadOlder() {
     if (loadingOlder || !hasMore || rawMessages.length === 0) return;
     const forChannel = channelId;
+    const before = rawMessages[0].id;
     loadingOlder = true;
     try {
       const older = await fetchChannelMessages(forChannel, {
-        before: rawMessages[0].id,
+        before,
         limit: PAGE_SIZE,
         deviceId: myDeviceId,
       });
-      if (forChannel !== channelId) return;
+      // The start of the list moved (see `fetchLatest`): this page no longer fits.
+      if (forChannel !== channelId || rawMessages[0]?.id !== before) return;
       hasMore = older.length === PAGE_SIZE;
       const fresh = older.filter(o => !rawMessages.some(m => m.id === o.id));
       if (fresh.length === 0) return;
@@ -1013,6 +1023,58 @@
     // Ignore scrolling while a channel is still loading or being positioned.
     if (loading || showPinnedOnly) return;
     if (container.scrollTop < 120) loadOlder();
+  }
+
+  // --- Keeping up with the newest messages ---------------------------------
+  // Live events aren't replayed, so the latest page is fetched when the
+  // channel opens and again whenever the connection comes (back) up.
+  let latestFetches = 0;
+  let connectedDuringFetch = false;
+  // What live events added and removed, so a page the server put together
+  // just before them doesn't undo them.
+  let arrivedIds = new Set<string>();
+  const deletedIds = new Set<string>();
+
+  /** Fetches the latest page and merges it in. `fresh` drops what was shown before. */
+  async function fetchLatest(forChannel: string, deviceId: string, fresh: boolean) {
+    latestFetches++;
+    arrivedIds = new Set();
+    try {
+      const page = await fetchChannelMessages(forChannel, { limit: PAGE_SIZE, deviceId });
+      if (forChannel !== channelId) return;
+      const shown = fresh
+        ? rawMessages.filter(m => m.channel_id === forChannel && arrivedIds.has(m.id))
+        : rawMessages;
+      const isFullPage = page.length === PAGE_SIZE;
+      const merged = mergeLatestPage(shown, page.filter(m => !deletedIds.has(m.id)), isFullPage, arrivedIds);
+      rawMessages = merged.messages;
+      if (fresh || merged.olderDropped || !isFullPage) hasMore = isFullPage;
+    } finally {
+      latestFetches--;
+      if (connectedDuringFetch && latestFetches === 0) {
+        connectedDuringFetch = false;
+        void catchUp();
+      }
+    }
+  }
+
+  async function catchUp() {
+    const forChannel = channelId;
+    try {
+      const { deviceId } = await deviceEncryptionReady();
+      if (forChannel !== channelId) return;
+      await fetchLatest(forChannel, deviceId, false);
+      if (forChannel === channelId) await scrollToBottom();
+    } catch (e) {
+      console.error('Failed to fetch missed messages:', e);
+    }
+  }
+
+  function onConnected() {
+    // A page already on its way may predate the connection: fetch again after it.
+    if (latestFetches > 0) connectedDuringFetch = true;
+    // Still loading but not fetching yet: that fetch will include everything.
+    else if (!loading) void catchUp();
   }
 
   async function loadMessages() {
@@ -1054,10 +1116,8 @@
       // all (see `HistoryQuery` in `messages.rs`).
       const { deviceId } = await deviceEncryptionReady();
       if (forChannel !== channelId) return;
-      const fetched = await fetchChannelMessages(forChannel, { limit: PAGE_SIZE, deviceId });
+      await fetchLatest(forChannel, deviceId, true);
       if (forChannel !== channelId) return;
-      rawMessages = fetched;
-      hasMore = fetched.length === PAGE_SIZE;
       loading = false;
       await scrollToBottom(true);
     } catch (e) {

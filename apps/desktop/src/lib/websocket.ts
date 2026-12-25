@@ -39,6 +39,9 @@ export class WSClient {
     this.ws.onopen = () => {
       console.log('WebSocket connected');
       this.reconnectAttempts = 0;
+      // Local event, not from the server: events sent while disconnected are
+      // never replayed, so whoever shows messages has to fetch what it missed.
+      this.emit('connected', null);
     };
 
     this.ws.onmessage = (event) => {
