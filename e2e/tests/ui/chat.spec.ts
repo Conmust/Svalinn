@@ -48,6 +48,71 @@ test('messages arrive live for others, once for the sender', async ({ browser })
   expect(pageErrors(memberPage)).toEqual([]);
 });
 
+/** Waits until `userId`'s first device is registered and has published its
+ * prekeys. Reloading before then makes the app wait out its 30 s setup claim. */
+async function deviceSetUp(userId: string) {
+  await expect
+    .poll(async () => (await sql(
+      `SELECT 1 FROM device_prekeys p JOIN device_keys d ON d.id = p.device_id
+       WHERE d.user_id = $1 AND p.key_type = 'signed' LIMIT 1`,
+      [userId],
+    )).length)
+    .toBe(1);
+}
+
+test('a message from a device registered after the channel was opened is readable', async ({ browser }) => {
+  const owner = await register('own');
+  const member = await register('mem');
+  const { server } = await createServer(owner);
+  await join(owner, server.id, member);
+
+  // The owner's copy of the device list is loaded before the member has any device.
+  const ownerPage = await openAs(browser, owner);
+  await deviceSetUp(owner.user.id);
+  const listLoaded = ownerPage.waitForResponse((r) => r.url().includes('/member-devices') && r.ok());
+  await ownerPage.reload();
+  await openChannel(ownerPage, server.name);
+  await listLoaded;
+
+  const memberPage = await openAs(browser, member);
+  await openChannel(memberPage, server.name);
+  // The owner has a prekey bundle, so this goes through the ratchet: the
+  // path that has to look the sender's device up.
+  const sent = memberPage.waitForRequest((r) => r.method() === 'POST' && /\/channels\/[^/]+\/messages$/.test(r.url()));
+  await sendMessage(memberPage, 'from a brand new device');
+  expect((await sent).postData()).toContain('"ratchet_header_json":"');
+
+  await expect(ownerPage.getByText('from a brand new device')).toBeVisible();
+  expect(pageErrors(ownerPage)).toEqual([]);
+  expect(pageErrors(memberPage)).toEqual([]);
+});
+
+test('a message sent before the channel\'s device list has loaded still goes out', async ({ browser }) => {
+  const owner = await register('own');
+  const { server } = await createServer(owner);
+  const page = await openAs(browser, owner);
+  await deviceSetUp(owner.user.id);
+
+  // Holds the device list back until Send has been clicked.
+  let held = 0;
+  let release = () => {};
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/member-devices', async (route) => {
+    held++;
+    await released;
+    await route.continue();
+  });
+  await page.reload();
+  await openChannel(page, server.name);
+  await sendMessage(page, 'sent straight away');
+  await page.waitForTimeout(500);
+  expect(held).toBeGreaterThan(0);
+  release();
+
+  await expect(page.getByText('sent straight away')).toBeVisible();
+  expect(pageErrors(page)).toEqual([]);
+});
+
 test('an @mention is highlighted for everyone, and the mentioned member\'s own row stands out', async ({ browser }) => {
   const { member, ownerPage, memberPage } = await twoMembers(browser);
   await sendMessage(ownerPage, `hey @${member.user.username}, check this out`);

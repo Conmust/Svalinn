@@ -401,17 +401,33 @@ openssl rand -base64 48
 
 ---
 
-## Use Supabase as the Database
+## Choose a Database
 
-Svalinn only needs Postgres, so a Supabase project works. Its server talks to the database directly and doesn't use Supabase's Data API, Auth or Storage.
+Svalinn only needs Postgres. CI and the bundled Docker setups use Postgres 16. Whichever option you pick, put its connection string in `.env` as `DATABASE_URL`, then run the migrations and start the server as below.
 
-1. **Connection string:** in the Supabase dashboard, click **Connect** and copy the **Session pooler** string (port 5432). It looks like `postgresql://postgres.<project-ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres`. Add `?sslmode=require` to the end and put it in `.env` as `DATABASE_URL`. If the password has characters like `@`, `:`, `/` or `#`, URL-encode them or choose a password without them.
-   - Don't use the **Transaction pooler** (port 6543). It breaks the prepared statements the server uses and the notifications that close a banned user's connection straight away.
-   - The **Direct connection** (`db.<project-ref>.supabase.co`) also works, but only if your network supports IPv6.
-2. **Turn off the Data API:** in **Project Settings → Data API**, disable it, or remove `public` from the exposed schemas. Supabase otherwise offers every table in `public`, including `users`, through a web API whose key is public. Migration `0028` also locks those tables down, as a second layer.
-3. **Run the migrations and start the server** as below.
+| Option | Good for | What to do |
+|---|---|---|
+| **Local Docker** (default) | Development and tests | `docker compose up -d`. The `DATABASE_URL` in `.env.example` already matches it. |
+| **Self-hosted stack** | Running a server for other people | Follow [docs/self-hosting.md](docs/self-hosting.md). Its Compose file runs Postgres next to the server and sets `DATABASE_URL` for you. |
+| **Your own Postgres** | A machine that already runs Postgres | Create a user and an empty database, then use `postgres://<user>:<password>@<host>:5432/<database>`. |
+| **Hosted Postgres** ([Neon](https://neon.com), [Supabase](https://supabase.com) or similar) | Not managing the database yourself | Use a direct or session-mode connection string, as described below. |
 
-Keep the tests on a separate database (local Docker, or a second Supabase project via `E2E_DATABASE_URL`): they create many throwaway accounts.
+### Hosted Postgres
+
+- **Don't use a transaction-mode pooler.** The server uses `LISTEN`/`NOTIFY` to close a banned user's connection straight away, and that doesn't work through one.
+- **Require TLS:** add `?sslmode=require` to the end of the connection string if it isn't there already.
+- **Special characters:** if the password contains characters like `@`, `:`, `/` or `#`, URL-encode them.
+
+**Neon:** use the direct connection string, whose hostname doesn't contain `-pooler`.
+
+**Supabase:**
+
+1. Click **Connect** and copy the **Session pooler** string (port 5432), not the **Transaction pooler** (port 6543). The **Direct connection** also works, but only if your network supports IPv6.
+2. Turn off the Data API: in **Project Settings → Data API**, disable it, or remove `public` from the exposed schemas. Supabase otherwise offers every table in `public`, including `users`, through a web API whose key is public. Migration `0028` also locks those tables down, as a second layer.
+
+### Keep Tests Separate
+
+The end-to-end tests create many throwaway accounts, so never point them at a database you care about. By default they use their own `svalinn_test` database in local Docker; set `E2E_DATABASE_URL` to use another one. The server's unit tests use `DATABASE_URL`, so set that to a test database before running `cargo test`.
 
 ---
 

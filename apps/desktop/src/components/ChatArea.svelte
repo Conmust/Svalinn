@@ -251,6 +251,35 @@
     }
   }
 
+  /** In-flight `resolveSenderDeviceId` refetches, so a page of messages from
+   * one unknown device triggers a single request rather than one each. */
+  const senderDeviceLookups = new Map<string, Promise<string | undefined>>();
+
+  /** Maps an entry's `sender_public_key` back to the sending device's id,
+   * refetching the device list once if it isn't known. There is no "device
+   * added" event, so a device registered after this channel was opened is
+   * missing from `channelMemberDevices` even though its messages are
+   * perfectly decryptable. Mirrors `DMChatArea.svelte`'s function of the
+   * same name; takes the message's own channel so switching channels
+   * mid-lookup can't make a readable message look undecryptable. */
+  async function resolveSenderDeviceId(forChannel: string, senderPublicKey: string): Promise<string | undefined> {
+    const known = channelMemberDevices.find(d => d.public_key === senderPublicKey)?.device_id;
+    if (known) return known;
+
+    const key = `${forChannel}:${senderPublicKey}`;
+    let lookup = senderDeviceLookups.get(key);
+    if (!lookup) {
+      lookup = fetchChannelMemberDevices(forChannel)
+        .then(devices => {
+          if (forChannel === channelId) channelMemberDevices = devices;
+          return devices.find(d => d.public_key === senderPublicKey)?.device_id;
+        })
+        .finally(() => senderDeviceLookups.delete(key));
+      senderDeviceLookups.set(key, lookup);
+    }
+    return lookup;
+  }
+
   /** Decrypts one ratchet-encrypted channel message's text, mirroring
    * `DMChatArea.svelte`'s identical function -- see there for the full
    * rationale. Needs `channelMemberDevices` (not `participantDevices`,
@@ -274,7 +303,7 @@
         return;
       }
 
-      const senderDeviceId = channelMemberDevices.find(d => d.public_key === mine.sender_public_key)?.device_id;
+      const senderDeviceId = await resolveSenderDeviceId(message.channel_id, mine.sender_public_key);
       if (!senderDeviceId) {
         ratchetDecryptState = { ...ratchetDecryptState, [message.id]: { status: 'done', text: null } };
         return;
@@ -423,7 +452,7 @@
       if (cachedKeyB64 !== null) {
         fileKey = fromB64(cachedKeyB64);
       } else if (mine.attachment_key_ratchet_header_json) {
-        const senderDeviceId = channelMemberDevices.find(d => d.public_key === mine.sender_public_key)?.device_id;
+        const senderDeviceId = await resolveSenderDeviceId(message.channel_id, mine.sender_public_key);
         if (senderDeviceId) {
           const header = JSON.parse(mine.attachment_key_ratchet_header_json);
           const envelope: RatchetEnvelope = {
@@ -521,6 +550,10 @@
   async function loadChannelMemberDevices() {
     const forChannel = channelId;
     try {
+      // Our own device must be registered first, or the list comes back
+      // without it (empty, if we're the only member).
+      await deviceEncryptionReady();
+      if (forChannel !== channelId) return;
       const devices = await fetchChannelMemberDevices(forChannel);
       if (forChannel !== channelId) return;
       channelMemberDevices = devices;
@@ -1206,6 +1239,14 @@
     const fileToSend = attachmentFile;
     sending = true;
     try {
+      // The list always includes this device, so empty means it hasn't
+      // loaded yet (or failed to) -- never something to encrypt for.
+      if (channelMemberDevices.length === 0) {
+        const forChannel = channelId;
+        await loadChannelMemberDevices();
+        if (forChannel !== channelId) return;
+        if (channelMemberDevices.length === 0) throw new Error('Could not load the channel member devices');
+      }
       let created: Message;
       try {
         created = await encryptAndSend(content, channelMemberDevices, fileToSend);
