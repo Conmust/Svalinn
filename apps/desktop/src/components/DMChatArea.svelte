@@ -32,7 +32,18 @@
     CryptoLibraryError,
     DeviceSetupError,
   } from '../lib/crypto';
-  import { encryptMessage, decryptMessage, RatchetNotSupportedError, b64, fromB64, type RatchetEnvelope } from '../lib/ratchet';
+  import {
+    encryptMessage,
+    decryptMessage,
+    RatchetNotSupportedError,
+    RatchetVerificationError,
+    b64,
+    fromB64,
+    type ExpectedPeerKeys,
+    type RatchetEnvelope,
+  } from '../lib/ratchet';
+  import { acceptContactKeys, checkContactKeys, mustReviewBeforeSending, type ContactKeyStatus } from '../lib/contact-keys';
+  import SafetyNumberModal from './SafetyNumberModal.svelte';
   import { getCachedPlaintext, cachePlaintext } from '../lib/message-history';
   import { getCachedConversationMessages, cacheConversationMessages, deleteCachedConversationMessage, type CachedDmMessage } from '../lib/message-cache';
   import { activeDeviceKeypair, deviceEncryptionReady } from '../lib/recovery';
@@ -370,7 +381,7 @@
         nonce: mine.nonce,
         initial: header.initial,
       };
-      const plaintext = await decryptMessage(senderDeviceId, envelope);
+      const plaintext = await decryptMessage(senderDeviceId, envelope, mine.sender_public_key);
       if (plaintext !== null) {
         await cachePlaintext(message.id, plaintext);
       }
@@ -524,7 +535,7 @@
             nonce: mine.attachment_key_nonce,
             initial: header.initial,
           };
-          const keyB64 = await decryptMessage(senderDeviceId, envelope);
+          const keyB64 = await decryptMessage(senderDeviceId, envelope, mine.sender_public_key);
           if (keyB64 !== null) {
             await cachePlaintext(attachmentKeyCacheId, keyB64);
             fileKey = fromB64(keyB64);
@@ -591,12 +602,40 @@
     loadParticipantDevices();
   }
 
+  // How each side's current devices compare with the ones this device
+  // remembers (see `lib/contact-keys.ts`). Null until the list has loaded.
+  let theirKeys: ContactKeyStatus | null = null;
+  let myKeys: ContactKeyStatus | null = null;
+  let showSafetyNumber = false;
+
+  function checkKeys() {
+    const theirs = participantDevices.filter(d => !d.is_me);
+    const mine = participantDevices.filter(d => d.is_me);
+    theirKeys = theirs.length > 0 ? checkContactKeys(theirs[0].user_id, theirs) : null;
+    myKeys = mine.length > 0 ? checkContactKeys(mine[0].user_id, mine) : null;
+  }
+
+  function acceptKeys(isMe: boolean) {
+    const devices = participantDevices.filter(d => d.is_me === isMe);
+    if (devices.length > 0) acceptContactKeys(devices[0].user_id, devices);
+    checkKeys();
+  }
+
+  function keysNeedReview(...statuses: (ContactKeyStatus | null)[]): boolean {
+    return statuses.some(s => s !== null && mustReviewBeforeSending(s));
+  }
+
+  function expectedKeys(d: ParticipantDevice): ExpectedPeerKeys {
+    return { identityPublicKey: d.public_key, signingPublicKey: d.signing_public_key };
+  }
+
   async function loadParticipantDevices() {
     const forConversation = conversationId;
     try {
       const devices = await fetchParticipantDevices(forConversation);
       if (forConversation !== conversationId) return;
       participantDevices = devices;
+      checkKeys();
       participantDevicesLoadFailed = false;
     } catch (e) {
       if (forConversation !== conversationId) return;
@@ -607,6 +646,7 @@
       // falsely tell the user the other participant has no encrypted
       // devices at all when we simply couldn't check.
       participantDevices = [];
+      checkKeys();
       participantDevicesLoadFailed = true;
     }
   }
@@ -917,7 +957,7 @@
       return { deviceId: d.device_id, ciphertext, nonce };
     }
     try {
-      const envelope = await encryptMessage(d.device_id, content);
+      const envelope = await encryptMessage(d.device_id, content, expectedKeys(d));
       return {
         deviceId: d.device_id,
         ciphertext: envelope.ciphertext,
@@ -952,7 +992,7 @@
       return wrapFileKey(fileKey, d.public_key, myPrivateKey as string);
     }
     try {
-      const envelope = await encryptMessage(d.device_id, b64(fileKey));
+      const envelope = await encryptMessage(d.device_id, b64(fileKey), expectedKeys(d));
       return {
         ciphertext: envelope.ciphertext,
         nonce: envelope.nonce,
@@ -1132,6 +1172,8 @@
         // with the fresh list rather than dropping the message outright.
         if (!isStaleDeviceListError(err)) throw err;
         await loadParticipantDevices();
+        // The fresh list can hold keys the user has to look at first.
+        if (keysNeedReview(theirKeys, myKeys)) throw new RatchetVerificationError();
         created = await encryptAndSend(content, participantDevices, fileToSend);
       }
       addMessage(created);
@@ -1142,6 +1184,9 @@
       console.error('Failed to send direct message:', e);
       if (isStaleDeviceListError(e)) {
         alert("Couldn't send: the recipient's devices changed, please try again");
+      } else if (e instanceof RatchetVerificationError) {
+        await loadParticipantDevices();
+        alert("Not sent: the encryption keys for this conversation couldn't be confirmed. Check any warning above the message box, then try again.");
       } else if (e instanceof CryptoLibraryError || e instanceof DeviceSetupError) {
         // Encryption itself broke mid-session (vs. a network hiccup) --
         // nothing sent, same as every other path here, but worth
@@ -1174,7 +1219,13 @@
   // too, so this alone wouldn't yet be reachable as a false positive --
   // but sending must stay hard-blocked on ANY of these failures, so it's
   // checked explicitly rather than relying on that staying true forever.
-  $: canSend = !panelError && !!myPrivateKey && !!myDeviceId && participantDevices.some(d => !d.is_me);
+  // Changed keys also hold sending back until the user has reviewed them.
+  $: canSend =
+    !panelError &&
+    !!myPrivateKey &&
+    !!myDeviceId &&
+    participantDevices.some(d => !d.is_me) &&
+    !keysNeedReview(theirKeys, myKeys);
 
   // --- Reporting a message -----------------------------------------
   // See routes::dm_reports' module doc comment: the report has to carry
@@ -1301,6 +1352,16 @@
     </div>
 
     {#if participantId}
+      <button
+        type="button"
+        class="w-7 h-7 flex-shrink-0 flex items-center justify-center border border-[#00ff00] text-[#00ff00] hover:bg-[#00ff00] hover:text-black transition-all terminal-glow"
+        aria-label="Safety number"
+        title={theirKeys?.verified ? 'Safety number (verified)' : 'Safety number'}
+        disabled={!$activeDeviceKeypair}
+        on:click={() => (showSafetyNumber = true)}
+      >
+        {theirKeys?.verified ? '✓' : '🛡'}
+      </button>
       <select
         class="flex-shrink-0 bg-black border border-[#00ff00] text-[#00ff00] text-xs px-1 py-1 terminal-glow max-w-[7rem]"
         aria-label="Disappearing messages"
@@ -1500,6 +1561,35 @@
         {'>'} This user hasn't set up encrypted messaging on any device yet &mdash; you can't send them a message.
       </div>
     {/if}
+    {#if theirKeys && (theirKeys.changed.length > 0 || theirKeys.added.length > 0 || theirKeys.verificationOutdated)}
+      <div class="text-xs text-[#ffaa00] mb-2 p-2 border border-[#ffaa00]" role="alert">
+        {#if theirKeys.changed.length > 0}
+          {'>'} The encryption keys for {participantUsername}'s device ({theirKeys.changed.join(', ')}) changed. This can
+          happen after they recover an account, but it could also mean someone is intercepting your messages.
+        {:else if theirKeys.added.length > 0}
+          {'>'} {participantUsername} added a new device ({theirKeys.added.join(', ')}).
+        {:else}
+          {'>'} {participantUsername}'s devices no longer match the ones you verified.
+        {/if}
+        {#if mustReviewBeforeSending(theirKeys)}
+          Compare safety numbers with them before you send anything.
+        {/if}
+        <div class="flex gap-3 mt-1">
+          <button type="button" class="underline hover:text-[#00ff00]" on:click={() => (showSafetyNumber = true)}>Compare safety number</button>
+          <button type="button" class="underline hover:text-[#00ff00]" on:click={() => acceptKeys(false)}>
+            {mustReviewBeforeSending(theirKeys) ? 'Continue without verifying' : 'OK'}
+          </button>
+        </div>
+      </div>
+    {/if}
+    {#if myKeys && (myKeys.changed.length > 0 || myKeys.added.length > 0)}
+      <div class="text-xs text-[#ffaa00] mb-2 p-2 border border-[#ffaa00]" role="alert">
+        {'>'} {myKeys.changed.length > 0 ? 'Encryption keys changed for a device' : 'A new device was added'} on your account
+        ({[...myKeys.changed, ...myKeys.added].join(', ')}). It can read your new messages. If this wasn't you, remove it in
+        Account settings and change your password.
+        <button type="button" class="underline hover:text-[#00ff00]" on:click={() => acceptKeys(true)}>This was me</button>
+      </div>
+    {/if}
     {#if attachmentError}
       <div class="text-xs text-[#ffaa00] mb-2 terminal-glow">{'>'} {attachmentError}</div>
     {/if}
@@ -1548,3 +1638,16 @@
     </form>
   </div>
 </div>
+
+{#if showSafetyNumber && $activeDeviceKeypair}
+  {#key conversationId}
+    <SafetyNumberModal
+      {conversationId}
+      {participantId}
+      {participantUsername}
+      myKeypair={$activeDeviceKeypair}
+      on:changed={loadParticipantDevices}
+      on:close={() => (showSafetyNumber = false)}
+    />
+  {/key}
+{/if}

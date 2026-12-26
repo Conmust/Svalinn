@@ -318,7 +318,7 @@
         nonce: mine.nonce,
         initial: header.initial,
       };
-      const plaintext = await decryptMessage(senderDeviceId, envelope);
+      const plaintext = await decryptMessage(senderDeviceId, envelope, mine.sender_public_key);
       if (plaintext !== null) {
         await cachePlaintext(message.id, plaintext);
       }
@@ -464,7 +464,7 @@
             nonce: mine.attachment_key_nonce,
             initial: header.initial,
           };
-          const keyB64 = await decryptMessage(senderDeviceId, envelope);
+          const keyB64 = await decryptMessage(senderDeviceId, envelope, mine.sender_public_key);
           if (keyB64 !== null) {
             await cachePlaintext(attachmentKeyCacheId, keyB64);
             fileKey = fromB64(keyB64);
@@ -1163,7 +1163,7 @@
       return { deviceId: d.device_id, ciphertext, nonce };
     }
     try {
-      const envelope = await encryptMessage(d.device_id, content);
+      const envelope = await encryptMessage(d.device_id, content, { identityPublicKey: d.public_key });
       return {
         deviceId: d.device_id,
         ciphertext: envelope.ciphertext,
@@ -1196,7 +1196,7 @@
       return wrapFileKey(fileKey, d.public_key, myPrivateKey as string);
     }
     try {
-      const envelope = await encryptMessage(d.device_id, b64(fileKey));
+      const envelope = await encryptMessage(d.device_id, b64(fileKey), { identityPublicKey: d.public_key });
       return {
         ciphertext: envelope.ciphertext,
         nonce: envelope.nonce,

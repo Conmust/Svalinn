@@ -640,7 +640,7 @@ pub async fn get_participant_devices(
 
     let devices: Vec<ParticipantDevice> = sqlx::query_as(
         r#"
-        SELECT dk.id AS device_id, dk.user_id, dk.public_key, dk.device_label, (dk.user_id = $1) AS is_me
+        SELECT dk.id AS device_id, dk.user_id, dk.public_key, dk.device_label, (dk.user_id = $1) AS is_me, dk.signing_public_key
         FROM device_keys dk
         JOIN conversation_participants cp ON cp.user_id = dk.user_id
         WHERE cp.conversation_id = $2
@@ -2163,6 +2163,11 @@ mod tests {
 
         let a_device1 = register_device(&db, user_a, 30, "A's Laptop").await;
         let b_device1 = register_device(&db, user_b, 31, "B's Laptop").await;
+        sqlx::query("UPDATE device_keys SET signing_public_key = 'b-signing-key' WHERE id = $1")
+            .bind(b_device1)
+            .execute(&db.pool)
+            .await
+            .expect("setup: setting B's signing key failed");
 
         let devices = get_participant_devices(State(db.clone()), CurrentUser(user_a), Path(conversation_id))
             .await
@@ -2174,6 +2179,8 @@ mod tests {
         assert!(mine.is_me);
         let theirs = devices.iter().find(|d| d.device_id == b_device1).expect("B's device should be listed");
         assert!(!theirs.is_me);
+        assert_eq!(theirs.signing_public_key.as_deref(), Some("b-signing-key"));
+        assert_eq!(mine.signing_public_key, None, "a device that hasn't published a signing key has none");
 
         cleanup_test_user(&db, user_a).await;
         cleanup_test_user(&db, user_b).await;

@@ -105,6 +105,9 @@ pub struct ParticipantDevice {
     pub public_key: String,
     pub device_label: String,
     pub is_me: bool,
+    /// The device's Ed25519 signing key, if it has published one. Clients
+    /// include it in the safety number two people compare.
+    pub signing_public_key: Option<String>,
 }
 
 // --- Double Ratchet prekey bundles & session pickles (migration 0038) -----

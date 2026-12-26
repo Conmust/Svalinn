@@ -164,13 +164,32 @@ migration: new conversations bootstrapped after both participants have
 upgraded get PQC-hybrid protection; everything else keeps working
 exactly as today.
 
-**Stage C -- signing identity.** Add an ML-DSA (or SLH-DSA) signing
-keypair alongside the Ed25519 one, and have `verifySignedPrekey` accept
-either signature (or require both, once adoption is high enough) --
-lower urgency than Stage B, since a forged signing key compromises
-future-handshake authenticity rather than retroactively exposing
-already-recorded ciphertext, so it doesn't carry Stage B's "harvest now"
-time pressure.
+**Stage C -- signing identity.** Add an ML-DSA-65 signing keypair
+alongside the Ed25519 one. Lower urgency than Stage B, since a forged
+signature compromises future-handshake authenticity rather than
+retroactively exposing already-recorded ciphertext, so it doesn't carry
+Stage B's "harvest now" time pressure. In three parts:
+
+1. **Remembered keys and safety numbers. Done** (`contact-keys.ts`).
+   Signing keys are handed out by the server, so a stronger signature adds
+   nothing if the server can swap the key it's checked against. Clients now
+   remember each DM contact's device keys, warn when they change, and show a
+   safety number to compare. A new session is refused if the prekey bundle
+   carries different keys than the device list. Not covered: channels check
+   the identity key against the member list, but don't remember keys or warn.
+2. **Server storage.** Optional columns for the ML-DSA public key and
+   signatures, and a larger size cap for signatures (3309 bytes, about 4400
+   base64 characters, against today's cap of 128).
+3. **Client signing and verification.** Generate and publish the key, keep it
+   in secure storage, and include it in the recovery backup. Sign the
+   device's X25519 identity key together with its prekeys; today that key
+   isn't signed at all. Add the new key to the safety number and to the
+   remembered keys.
+
+Once a device has an ML-DSA key, **both** signatures are required. Accepting
+either one, as this plan first proposed, would add no protection: an attacker
+who can forge Ed25519 would present only that signature. For the same reason,
+a device remembered as having an ML-DSA key must not be accepted without one.
 
 ## Open questions, not yet decided
 
@@ -192,9 +211,5 @@ time pressure.
 
 ## Recommended next step
 
-Stage C: add an ML-DSA (or SLH-DSA) signing keypair alongside the
-Ed25519 one, and have `verifySignedPrekey` (and Stage B's new
-`verifyMlKemPrekey`) accept either signature, as described above. Lower
-urgency than Stage B was -- see Stage C's own entry for why -- so this
-can wait for a quieter moment; nothing about Stage B's shipped hybrid
-handshake blocks it.
+Stage C part 2, then part 3. The server has to be updated before clients start
+publishing the new key.

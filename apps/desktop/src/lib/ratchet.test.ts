@@ -28,6 +28,7 @@
 import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ExpectedPeerKeys, RatchetEnvelope } from './ratchet';
 
 // --- Fake localStorage, one instance per simulated device -----------------
 
@@ -255,8 +256,26 @@ vi.mock('./devices', async () => {
 // store immediately before touching that device's functions (`on` below),
 // and never interleaving two devices' calls within a single `await` chain.
 
+type RatchetModule = typeof import('./ratchet');
+
+/** `ratchet.ts` as the chat views call it, with the peer's listed keys
+ * filled in from the fake server unless a test passes its own. */
+type HarnessRatchet = Omit<RatchetModule, 'encryptMessage' | 'decryptMessage'> & {
+  encryptMessage(peerDeviceId: string, plaintext: string, expected?: ExpectedPeerKeys): Promise<RatchetEnvelope>;
+  decryptMessage(peerDeviceId: string, envelope: RatchetEnvelope, senderPublicKey?: string): Promise<string | null>;
+};
+
+function withListedKeys(ratchet: RatchetModule): HarnessRatchet {
+  const listed = (id: string) => fakeServer.devices.get(id)?.identityPublicKey ?? '';
+  return {
+    ...ratchet,
+    encryptMessage: (id, text, expected = { identityPublicKey: listed(id) }) => ratchet.encryptMessage(id, text, expected),
+    decryptMessage: (id, envelope, key = listed(id)) => ratchet.decryptMessage(id, envelope, key),
+  };
+}
+
 interface DeviceHarness {
-  ratchet: typeof import('./ratchet');
+  ratchet: HarnessRatchet;
   crypto: typeof import('./crypto');
   storage: FakeLocalStorage;
   deviceId: string;
@@ -281,7 +300,7 @@ async function createDeviceHarness(): Promise<DeviceHarness> {
   const crypto = await import('./crypto');
   const { deviceId } = await crypto.ensureDeviceKeypair();
   await ratchet.ensureRatchetReady();
-  return { ratchet, crypto, storage, deviceId };
+  return { ratchet: withListedKeys(ratchet), crypto, storage, deviceId };
 }
 
 describe('Double Ratchet session (ratchet.ts)', () => {
@@ -316,6 +335,45 @@ describe('Double Ratchet session (ratchet.ts)', () => {
     // And a further back-and-forth, to exercise repeated ratchet steps.
     const env5 = await on(bob, ({ ratchet }) => ratchet.encryptMessage(alice.deviceId, 'cool, talk soon'));
     expect(await on(alice, ({ ratchet }) => ratchet.decryptMessage(bob.deviceId, env5))).toBe('cool, talk soon');
+  });
+
+  it('refuses to start a session when the prekey bundle carries different keys than the device list', async () => {
+    const alice = await createDeviceHarness();
+    const bob = await createDeviceHarness();
+    const mallory = await createDeviceHarness();
+    const listed = fakeServer.devices.get(bob.deviceId)!;
+    const expected = { identityPublicKey: listed.identityPublicKey, signingPublicKey: listed.identitySigningPublicKey };
+
+    // A bundle that is valid in itself, but belongs to somebody else.
+    fakeServer.devices.set(bob.deviceId, fakeServer.devices.get(mallory.deviceId)!);
+    await expect(
+      on(alice, ({ ratchet }) => ratchet.encryptMessage(bob.deviceId, 'secret', expected))
+    ).rejects.toMatchObject({ name: 'RatchetVerificationError' });
+
+    // Same identity key, but prekeys signed by a different signing key.
+    fakeServer.devices.set(bob.deviceId, {
+      ...fakeServer.devices.get(mallory.deviceId)!,
+      identityPublicKey: listed.identityPublicKey,
+    });
+    await expect(
+      on(alice, ({ ratchet }) => ratchet.encryptMessage(bob.deviceId, 'secret', expected))
+    ).rejects.toMatchObject({ name: 'RatchetVerificationError' });
+
+    fakeServer.devices.set(bob.deviceId, listed);
+    const env = await on(alice, ({ ratchet }) => ratchet.encryptMessage(bob.deviceId, 'secret', expected));
+    expect(await on(bob, ({ ratchet }) => ratchet.decryptMessage(alice.deviceId, env))).toBe('secret');
+  });
+
+  it("refuses a handshake whose identity key isn't the sending device's listed one", async () => {
+    const alice = await createDeviceHarness();
+    const bob = await createDeviceHarness();
+    const mallory = await createDeviceHarness();
+    const forged = await on(mallory, ({ ratchet }) => ratchet.encryptMessage(bob.deviceId, 'I am alice'));
+    expect(await on(bob, ({ ratchet }) => ratchet.decryptMessage(alice.deviceId, forged))).toBeNull();
+
+    // The refusal leaves no session behind, so the real device still gets through.
+    const real = await on(alice, ({ ratchet }) => ratchet.encryptMessage(bob.deviceId, 'really alice'));
+    expect(await on(bob, ({ ratchet }) => ratchet.decryptMessage(alice.deviceId, real))).toBe('really alice');
   });
 
   it('returns null for a tampered ciphertext instead of throwing', async () => {

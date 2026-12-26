@@ -338,7 +338,7 @@ pub async fn get_channel_member_devices(
 
     let devices: Vec<ParticipantDevice> = sqlx::query_as(
         r#"
-        SELECT dk.id AS device_id, dk.user_id, dk.public_key, dk.device_label, (dk.user_id = $1) AS is_me
+        SELECT dk.id AS device_id, dk.user_id, dk.public_key, dk.device_label, (dk.user_id = $1) AS is_me, dk.signing_public_key
         FROM device_keys dk
         WHERE dk.user_id = ANY($2)
         ORDER BY dk.created_at ASC
