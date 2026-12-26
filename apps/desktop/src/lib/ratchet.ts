@@ -57,6 +57,7 @@ import {
 } from './devices';
 import { generateMlKemKeypair, encapsulate, decapsulate } from './pqc';
 import * as secureStorage from './secure-storage';
+import { forgetContactKeys } from './contact-keys';
 
 export { RatchetNotSupportedError };
 
@@ -680,13 +681,28 @@ function verifyMlKemPrekey(bundle: PrekeyBundle): void {
   }
 }
 
+/** The keys the caller already knows for a peer device, from the device list
+ * the user's key-change warnings and safety number are based on. A new session
+ * is only started if the prekey bundle agrees, so the server can't show one
+ * key in the list and have messages encrypted to another. */
+export interface ExpectedPeerKeys {
+  identityPublicKey: string;
+  signingPublicKey?: string | null;
+}
+
 /** Bootstraps a brand-new session as the INITIATOR: fetches `peerDeviceId`'s
  * published prekey bundle, verifies its signature, runs the X3DH DH
  * computations, and derives the session's initial state. The caller (see
  * `encryptMessage`) is responsible for attaching the resulting
  * `pendingInitialHeader` to the first actual message sent. */
-async function bootstrapSessionAsInitiator(peerDeviceId: string): Promise<RatchetState> {
+async function bootstrapSessionAsInitiator(peerDeviceId: string, expected: ExpectedPeerKeys): Promise<RatchetState> {
   const bundle = await fetchPrekeyBundle(peerDeviceId);
+  if (
+    bundle.identityPublicKey !== expected.identityPublicKey ||
+    (expected.signingPublicKey && bundle.identitySigningPublicKey !== expected.signingPublicKey)
+  ) {
+    throw new RatchetVerificationError("A device's prekey bundle doesn't match the keys listed for that device.");
+  }
   verifySignedPrekey(bundle);
   verifyMlKemPrekey(bundle);
 
@@ -1309,6 +1325,7 @@ export async function forgetLocalRatchetIdentity(): Promise<void> {
     /* best-effort, same as every other local write in this module */
   }
   sessionLocks.clear();
+  forgetContactKeys();
 }
 
 /** Structural sanity check for a value that's about to be trusted as a
@@ -1609,11 +1626,15 @@ function withSessionLock<T>(myDeviceId: string, peerDeviceId: string, fn: () => 
  * `RatchetNotSupportedError` if the peer device hasn't opted into the
  * Double Ratchet (no published signed prekey) -- callers should catch
  * that and fall back to `crypto.ts`'s stateless per-device encryption. */
-export async function encryptMessage(peerDeviceId: string, plaintext: string): Promise<RatchetEnvelope> {
+export async function encryptMessage(
+  peerDeviceId: string,
+  plaintext: string,
+  expected: ExpectedPeerKeys
+): Promise<RatchetEnvelope> {
   const { deviceId: myDeviceId, publicKey: myIdentityPublicKeyB64 } = await ensureDeviceKeypair();
   return withSessionLock(myDeviceId, peerDeviceId, async () => {
     const existing = await loadOrRecoverSession(myDeviceId, peerDeviceId, myIdentityPublicKeyB64);
-    const state = existing ?? (await bootstrapSessionAsInitiator(peerDeviceId));
+    const state = existing ?? (await bootstrapSessionAsInitiator(peerDeviceId, expected));
 
     const result = ratchetEncrypt(state, plaintext);
     const envelope: RatchetEnvelope = { dh: result.dh, pn: result.pn, n: result.n, ciphertext: result.ciphertext, nonce: result.nonce };
@@ -1638,8 +1659,18 @@ export async function encryptMessage(peerDeviceId: string, plaintext: string): P
  * (its `initial` block carries what's needed to do so). Returns null --
  * never throws -- for any decryption failure, matching `crypto.ts`'s
  * `decryptFromSender` contract: a bad/tampered message degrades to "can't
- * show this one" rather than crashing the conversation. */
-export async function decryptMessage(peerDeviceId: string, envelope: RatchetEnvelope): Promise<string | null> {
+ * show this one" rather than crashing the conversation. A handshake that
+ * claims a different identity key than `senderPublicKey`, the one listed for
+ * the sending device, is one of those failures. */
+export async function decryptMessage(
+  peerDeviceId: string,
+  envelope: RatchetEnvelope,
+  senderPublicKey: string
+): Promise<string | null> {
+  if (envelope.initial && envelope.initial.identityPublicKey !== senderPublicKey) {
+    console.warn("Refusing a ratchet handshake that doesn't match the sending device's identity key.");
+    return null;
+  }
   const { deviceId: myDeviceId, publicKey: myIdentityPublicKeyB64 } = await ensureDeviceKeypair();
   return withSessionLock(myDeviceId, peerDeviceId, () => decryptMessageLocked(myDeviceId, peerDeviceId, myIdentityPublicKeyB64, envelope));
 }

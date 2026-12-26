@@ -34,6 +34,7 @@
 import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ExpectedPeerKeys, RatchetEnvelope } from './ratchet';
 
 class FakeLocalStorage {
   private store = new Map<string, string>();
@@ -256,8 +257,26 @@ vi.mock('./devices', async () => {
   };
 });
 
+type RatchetModule = typeof import('./ratchet');
+
+/** `ratchet.ts` as the chat views call it, with the peer's listed keys
+ * filled in from the fake server unless a test passes its own. */
+type HarnessRatchet = Omit<RatchetModule, 'encryptMessage' | 'decryptMessage'> & {
+  encryptMessage(peerDeviceId: string, plaintext: string, expected?: ExpectedPeerKeys): Promise<RatchetEnvelope>;
+  decryptMessage(peerDeviceId: string, envelope: RatchetEnvelope, senderPublicKey?: string): Promise<string | null>;
+};
+
+function withListedKeys(ratchet: RatchetModule): HarnessRatchet {
+  const listed = (id: string) => fakeServer.devices.get(id)?.identityPublicKey ?? '';
+  return {
+    ...ratchet,
+    encryptMessage: (id, text, expected = { identityPublicKey: listed(id) }) => ratchet.encryptMessage(id, text, expected),
+    decryptMessage: (id, envelope, key = listed(id)) => ratchet.decryptMessage(id, envelope, key),
+  };
+}
+
 interface DeviceHarness {
-  ratchet: typeof import('./ratchet');
+  ratchet: HarnessRatchet;
   crypto: typeof import('./crypto');
   storage: FakeLocalStorage;
   deviceId: string;
@@ -282,7 +301,7 @@ async function createDeviceHarness(): Promise<DeviceHarness> {
   const crypto = await import('./crypto');
   const { deviceId } = await crypto.ensureDeviceKeypair();
   await ratchet.ensureRatchetReady();
-  return { ratchet, crypto, storage, deviceId };
+  return { ratchet: withListedKeys(ratchet), crypto, storage, deviceId };
 }
 
 describe('Ratchet regressions (reported by external review)', () => {

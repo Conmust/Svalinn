@@ -38,6 +38,9 @@ export interface ParticipantDevice {
   /** True for one of the CURRENT user's own devices (which may or may not
    * be the device making the request -- see `encryptForConversation`). */
   is_me: boolean;
+  /** The device's Ed25519 signing key. Null until it has published one, and
+   * missing from a server that predates this field. */
+  signing_public_key?: string | null;
 }
 
 /** Registers this device with the server and returns its new `device_id`.
